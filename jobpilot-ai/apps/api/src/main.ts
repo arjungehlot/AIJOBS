@@ -4,7 +4,7 @@ import { NestExpressApplication } from '@nestjs/platform-express';
 import { env } from './common/env';
 import { AppModule } from './app.module';
 
-async function bootstrap() {
+async function bootstrap() { 
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   app.setGlobalPrefix('api/v1');
   app.enableCors({ origin: env.webUrl });
