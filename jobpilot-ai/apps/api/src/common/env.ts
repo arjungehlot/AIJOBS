@@ -16,7 +16,13 @@ function req(name: string): string {
 
 export const env = {
   get port() { return Number(process.env.PORT ?? 4000); },
-  get webUrl() { return process.env.WEB_URL ?? 'http://localhost:3000'; },
+  /** Public web address, cleaned: first value of a list, quotes/spaces/newlines removed, scheme added, no path or trailing slash.
+   *  A malformed WEB_URL used to make the Google sign-in redirect invalid (ERR_INVALID_REDIRECT). */
+  get webUrl() {
+    const raw = (process.env.WEB_URL ?? '').split(/[,\s;]+/).map((x) => x.replace(/^["']+|["']+$/g, '').trim()).find(Boolean) ?? '';
+    if (!raw) return 'http://localhost:3000';
+    try { return new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`).origin; } catch { return 'http://localhost:3000'; }
+  },
   get mongoUri() { return req('MONGODB_URI'); },
   get authSecret() {
     const s = req('AUTH_SECRET');
@@ -40,7 +46,7 @@ export const env = {
   get outreachDailyLimit() { return Math.max(1, Math.min(400, Number(process.env.OUTREACH_DAILY_LIMIT ?? 50) || 50)); },
   get googleClientId() { return process.env.GOOGLE_CLIENT_ID ?? ''; },
   get googleClientSecret() { return process.env.GOOGLE_CLIENT_SECRET ?? ''; },
-  get gmailRedirectUri() { return process.env.GMAIL_REDIRECT_URI || `http://localhost:${process.env.PORT ?? 4000}/api/v1/integrations/gmail/callback`; },
+  get gmailRedirectUri() { return (process.env.GMAIL_REDIRECT_URI ?? '').trim().replace(/^["']+|["']+$/g, '') || `http://localhost:${process.env.PORT ?? 4000}/api/v1/integrations/gmail/callback`; },
   /** Optional free keys from developer.adzuna.com. Adds India-wide listings. */
   /** Himalayas API key (optional, raises the rate limit). Accepts HIMALAYAS_API_KEY, or the name "Himalayas". */
   get himalayasKey() { return (process.env.HIMALAYAS_API_KEY ?? process.env.Himalayas ?? process.env.HIMALAYAS ?? '').trim(); },
