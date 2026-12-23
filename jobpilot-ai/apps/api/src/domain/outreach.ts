@@ -52,7 +52,7 @@ export function parseRecipients(text: string, opts: { selfEmail?: string; max?: 
 /** {{name}}, {{first_name}}, {{company}} with polite fallbacks, so a missing cell never leaves a hole in the sentence. */
 export function fillTemplate(t: string, r: Recipient): string {
   const name = r.name?.trim() || 'Hiring Team';
-  const first = r.name?.trim() ? r.name.trim().split(/\s+/)[0] : 'there';
+  const first = r.name?.trim() ? r.name.trim().split(/\s+/)[0] : 'Hiring Team';
   const company = r.company?.trim() || 'your company';
   return t.replace(/\{\{\s*(name|first_name|company)\s*\}\}/gi, (_m, k: string) => ({ name, first_name: first, company } as Record<string, string>)[k.toLowerCase()]);
 }
@@ -146,13 +146,13 @@ export const urlsIn = (s: string) => Array.from(new Set((s.match(/\bhttps?:\/\/[
 export interface WaTextOpts { recipientName?: string; company?: string; senderName: string; role?: string; skills?: string[]; links?: string[]; custom?: string }
 /** Fills {{name}}, {{first_name}}, {{company}} (with polite fallbacks). */
 export function fillWa(t: string, o: { name?: string; company?: string }) {
-  const name = o.name?.trim() || 'Hiring Team'; const first = o.name?.trim() ? o.name.trim().split(/\s+/)[0] : 'there'; const company = o.company?.trim() || 'your company';
+  const name = o.name?.trim() || 'Hiring Team'; const first = o.name?.trim() ? o.name.trim().split(/\s+/)[0] : 'Hiring Team'; const company = o.company?.trim() || 'your company';
   return t.replace(/\{\{\s*(name|first_name|company)\s*\}\}/gi, (_m, k: string) => ({ name, first_name: first, company } as Record<string, string>)[k.toLowerCase()]);
 }
 
 /** A tidy WhatsApp message (bold with *…*). Uses only facts passed in, never invents any. Kept under the 1,024-character caption limit. */
 export function renderWhatsAppText(o: WaTextOpts): string {
-  const first = o.recipientName?.trim() ? o.recipientName.trim().split(/\s+/)[0] : 'there';
+  const first = o.recipientName?.trim() ? o.recipientName.trim().split(/\s+/)[0] : 'Hiring Team';
   const company = o.company?.trim() || 'your company';
   const middle = o.custom?.trim() || `I'm *${o.senderName}*${o.role ? `, a ${o.role}` : ''}. I'm writing to ask whether *${company}* has any openings${o.role ? ` for *${o.role}*` : ''}.`;
   const lines = [`👋 Hello ${first},`, '', middle, '', '📄 *My resume is attached* — it covers my projects and experience.'];
@@ -162,4 +162,14 @@ export function renderWhatsAppText(o: WaTextOpts): string {
   lines.push('', 'I would be glad to talk if there is a fit. Thank you for your time 🙏', `*${o.senderName}*`);
   const out = lines.join('\n');
   return out.length <= 1000 ? out : `${out.slice(0, 996).trimEnd()}…`;
+}
+
+/** Best-effort job title from the top lines of a pasted post ("🚀 WE'RE HIRING | WEB DEVELOPER" -> "Web Developer"). Used only when the AI is unavailable. */
+export function roleFromPost(post: string): string | undefined {
+  for (const raw of post.split(/\r?\n/).slice(0, 8)) {
+    const l = raw.replace(/[^\p{L}\p{N}\s|:&/+.,'’-]/gu, ' ').replace(/\s+/g, ' ').trim();
+    const t = l.replace(/\b(we(?:'|’)?re|we are)\s+hiring\b|\bhiring\b|\bjob opening\b|\bvacancy\b|\burgent(?:ly)?\b|\bopening for\b|\blooking for (?:an?|the)?\b|\bimmediate joiners?\b/gi, ' ').replace(/^[\s|:–—-]+|[\s|:–—-]+$/g, '').replace(/\s+/g, ' ');
+    if (t && t !== l && t.length >= 3 && t.length <= 60 && t.split(' ').length <= 6) return /[a-z]/.test(t) ? t : t.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  return undefined;
 }

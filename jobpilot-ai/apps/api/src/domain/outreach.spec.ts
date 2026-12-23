@@ -63,5 +63,5 @@ test('WhatsApp message is tidy, personal and within the caption limit', () => {
   const t = renderWhatsAppText({ recipientName: 'Priya Shah', company: 'Zeta', senderName: 'Arjun', skills: ['React', 'Node.js'], links: ['https://github.com/arjun'] });
   assert.match(t, /^👋 Hello Priya,/); assert.match(t, /\*Zeta\*/); assert.match(t, /\*My resume is attached\*/); assert.match(t, /React · Node\.js/); assert.match(t, /github\.com\/arjun/);
   assert.ok(renderWhatsAppText({ senderName: 'A', custom: 'x'.repeat(3000) }).length <= 1000);
-  assert.equal(fillWa('Hi {{first_name}} at {{company}}', {}), 'Hi there at your company');
+  assert.equal(fillWa('Hi {{first_name}} at {{company}}', {}), 'Hi Hiring Team at your company');
 });

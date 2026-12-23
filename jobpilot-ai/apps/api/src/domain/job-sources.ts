@@ -47,6 +47,33 @@ export function fromRemotive(json: any): RawJob[] {
   })).filter(Boolean) as RawJob[];
 }
 
+/**
+ * Hacker News "Ask HN: Who is hiring?" comments (Algolia API). Unlike job boards, these posts are written by the hiring people themselves
+ * and usually end with "email jobs@company.com", so they are the best free source of real apply emails.
+ * First line convention: "Company | Role | Location | Remote | ...".
+ */
+export function fromHn(json: any): RawJob[] {
+  const hits: any[] = Array.isArray(json?.hits) ? json.hits : [];
+  return hits.filter((x) => x && x.story_id && String(x.parent_id) === String(x.story_id) && typeof x.comment_text === 'string').map((x) => {
+    const text = htmlToText(x.comment_text.replace(/<p>/gi, '<br>')).slice(0, 20000); // HN separates paragraphs with an opening <p>
+    const head = text.split('\n').find((l) => l.trim()) ?? '';
+    if (text.length < 80 || head.length > 320 || !head.includes('|')) return null;
+    const parts = head.split(/\s*\|\s*/).map((p) => p.trim()).filter(Boolean);
+    const company = parts[0].replace(/\s*\(?https?:\/\/\S+\)?/g, '').replace(/\s*\(YC [^)]*\)/i, '').trim().slice(0, 80);
+    const roleRe = /engineer|developer|designer|manager|scientist|analyst|architect|devops|sre|\blead\b|intern|founder|product|full.?stack|front.?end|back.?end|\bdata\b|\bml\b|\bai\b|programmer|support|sales|marketing|writer|researcher/i;
+    const title = (parts.slice(1).find((p) => roleRe.test(p)) ?? parts[1] ?? 'Open role').slice(0, 120);
+    const location = parts.slice(1).find((p) => p !== title && /remote|onsite|on-site|hybrid|usa|\bus\b|\buk\b|europe|india|canada|germany|berlin|london|new york|\bnyc\b|san francisco|\bsf\b|worldwide|emea|apac/i.test(p))?.slice(0, 120);
+    const type = parts.find((p) => /full.?time|part.?time|contract|intern(ship)?|freelance/i.test(p));
+    const href = /href="([^"]+)"/i.exec(x.comment_text)?.[1];
+    const link = href ? htmlToText(href).split(/\s/)[0] : '';
+    return finish({
+      source: 'hn', providerJobId: String(x.objectID ?? ''), company, title, description: text,
+      location: location || (mode(head) === 'remote' ? 'Remote' : undefined), workMode: mode(head), employmentType: type ? type.slice(0, 50) : undefined,
+      applicationUrl: /^https?:\/\//i.test(link) ? link.slice(0, 500) : `https://news.ycombinator.com/item?id=${x.objectID}`, postedAt: date(x.created_at_i ?? x.created_at), tags: [],
+    });
+  }).filter(Boolean) as RawJob[];
+}
+
 export function fromArbeitnow(json: any): RawJob[] {
   return (Array.isArray(json?.data) ? json.data : []).map((x: any) => finish({
     source: 'arbeitnow', providerJobId: String(x.slug ?? ''), company: str(x.company_name), title: str(x.title), description: htmlToText(x.description).slice(0, 20000),
@@ -112,24 +139,26 @@ export function fromAdzuna(json: any, country = 'in'): RawJob[] {
   })).filter(Boolean) as RawJob[];
 }
 
-export const SOURCES = ['remotive', 'arbeitnow', 'remoteok', 'jobicy', 'himalayas', 'themuse', 'adzuna'] as const;
+export const SOURCES = ['remotive', 'arbeitnow', 'remoteok', 'jobicy', 'himalayas', 'themuse', 'adzuna', 'hn'] as const;
 export type SourceId = (typeof SOURCES)[number];
 
 /** Public, key-less endpoints. `q` is a free-text title/skill query. */
-export function sourceUrl(id: SourceId, q: string, keys: { adzunaId?: string; adzunaKey?: string; country?: string; page?: number } = {}): string {
+export function sourceUrl(id: SourceId, q: string, keys: { adzunaId?: string; adzunaKey?: string; jobicyKey?: string; country?: string; page?: number } = {}): string {
   const e = encodeURIComponent(q);
   switch (id) {
     case 'remotive': return `https://remotive.com/api/remote-jobs?limit=60${q ? `&search=${e}` : ''}`;
     case 'arbeitnow': return 'https://www.arbeitnow.com/api/job-board-api';
     case 'remoteok': return 'https://remoteok.com/api';
-    case 'jobicy': return `https://jobicy.com/api/v2/remote-jobs?count=50${q ? `&tag=${e}` : ''}`;
+    // With a Commercial key the newer endpoint returns the employer's own application link in `url` ($0.01 once per job per key), so keep pages small.
+    case 'jobicy': return keys.jobicyKey ? `https://jobicy.com/api/jobs?count=25${q ? `&tag=${e}` : ''}` : `https://jobicy.com/api/v2/remote-jobs?count=50${q ? `&tag=${e}` : ''}`;
     // Search endpoint: free text `q`, ISO `country` (jobs that accept applicants from there, plus worldwide ones), newest first, 20 per page.
     case 'himalayas': return `https://himalayas.app/jobs/api/search?${q ? `q=${e}&` : ''}sort=recent${keys.country ? `&country=${encodeURIComponent(keys.country.toUpperCase())}` : ''}${keys.page && keys.page > 1 ? `&page=${keys.page}` : ''}`;
+    case 'hn': return 'https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&hitsPerPage=6'; // two-step source: the service finds the newest threads, then reads their comments
     case 'themuse': return 'https://www.themuse.com/api/public/jobs?page=1&descending=true';
     case 'adzuna': return `https://api.adzuna.com/v1/api/jobs/${keys.country ?? 'in'}/search/1?app_id=${encodeURIComponent(keys.adzunaId ?? '')}&app_key=${encodeURIComponent(keys.adzunaKey ?? '')}&results_per_page=50&sort_by=date&max_days_old=30${q ? `&what=${e}` : ''}`;
   }
 }
-export const PARSERS: Record<SourceId, (j: any) => RawJob[]> = { remotive: fromRemotive, arbeitnow: fromArbeitnow, remoteok: fromRemoteOk, jobicy: fromJobicy, himalayas: fromHimalayas, themuse: fromTheMuse, adzuna: fromAdzuna };
+export const PARSERS: Record<SourceId, (j: any) => RawJob[]> = { remotive: fromRemotive, arbeitnow: fromArbeitnow, remoteok: fromRemoteOk, jobicy: fromJobicy, himalayas: fromHimalayas, themuse: fromTheMuse, hn: fromHn, adzuna: fromAdzuna };
 
 export interface Relevance { titles: string[]; skills: string[]; query?: string }
 /** Cheap pre-filter so only plausible jobs are stored and (later) sent to the AI. 0 = unrelated. */

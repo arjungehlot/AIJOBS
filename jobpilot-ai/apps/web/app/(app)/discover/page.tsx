@@ -11,7 +11,7 @@ const ago = (d?: string) => { if (!d) return ''; const n = Math.floor((Date.now(
 
 export default function Discover() {
   const [profiles, setProfiles] = useState<any[]>([]); const [resumes, setResumes] = useState<any[]>([]); const [sources, setSources] = useState<any[]>([]);
-  const [f, setF] = useState({ profileId: '', query: '', limit: 20, enrich: true, maxAge: 5 }); const [on, setOn] = useState<Record<string, boolean>>({});
+  const [f, setF] = useState({ profileId: '', query: '', limit: 20, enrich: true, maxAge: 5, contactOnly: false }); const [on, setOn] = useState<Record<string, boolean>>({});
   const [res, setRes] = useState<any>(null); const [busy, setBusy] = useState(false); const [err, setErr] = useState(''); const [ok, setOk] = useState('');
   const [ai, setAi] = useState<any>(null); const [mail, setMail] = useState<any>(null);
   const [draft, setDraft] = useState<any>(null); // right-side panel
@@ -60,7 +60,7 @@ export default function Discover() {
     e?.preventDefault(); setBusy(true); setErr(''); setOk(''); setRes(null); setSel({}); setSt({}); setSteps([]); setPct(0); setT0(Date.now());
     try {
       const sel = Object.keys(on).filter((k) => on[k]);
-      const { id } = await api('/discovery/start', { body: { careerProfileId: f.profileId, query: f.query || undefined, sources: sel.length ? sel : undefined, limit: f.limit, enrich: f.enrich, maxAgeDays: f.maxAge, countries: cc.length ? cc : undefined, includeWorldwide: ww } });
+      const { id } = await api('/discovery/start', { body: { careerProfileId: f.profileId, query: f.query || undefined, sources: sel.length ? sel : undefined, limit: f.limit, enrich: f.enrich, maxAgeDays: f.contactOnly ? Math.max(f.maxAge, 14) : f.maxAge, contactOnly: f.contactOnly || undefined, countries: cc.length ? cc : undefined, includeWorldwide: ww } });
       let seen = 0;
       // The server reports each real step as it happens; we poll for new ones.
       let fails = 0;
@@ -265,6 +265,7 @@ export default function Discover() {
           <span className="jf-lab">Sources</span>
           {sources.map((s) => <label key={s.id} className="pg-chk"><input type="checkbox" checked={!!on[s.id]} onChange={(e) => setOn({ ...on, [s.id]: e.target.checked })} /><span>{s.name}</span></label>)}
           <span style={{ flex: 1 }} />
+          <label className="pg-chk" title="Hide openings that state no HR email or phone number, and look back at least 14 days so there is more to choose from"><input type="checkbox" checked={f.contactOnly} onChange={(e) => setF({ ...f, contactOnly: e.target.checked })} /><span>📧 Only jobs with email or phone</span></label>
           <label className="pg-chk" title={ai?.configured ? `Uses ${ai.model}` : 'Add GEMINI_API_KEY to enable'}>
             <input type="checkbox" disabled={!ai?.configured} checked={f.enrich && !!ai?.configured} onChange={(e) => setF({ ...f, enrich: e.target.checked })} /><span title="Gemini suggests related job titles from your skills, searches them too, and rates the fit of the best openings">✨ AI search boost + review{ai?.configured && <em className="jf-model">{ai.model}</em>}</span>
           </label>

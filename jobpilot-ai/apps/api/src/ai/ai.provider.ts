@@ -15,6 +15,8 @@ export interface AiProvider {
   extractJob(input: JobInput, opts?: AiOpts): Promise<ExtractedJob>;
   /** Drafts an application email from verified facts only. */
   draftEmail(ctx: DraftContext, opts?: AiOpts): Promise<{ subject: string; body: string }>;
+  /** Reads a pasted job post and writes the application email plus a short WhatsApp intro for it. */
+  draftFromPost?(ctx: { candidateName: string; skills: string[]; resumeFacts?: string; post: string; roleHint?: string }, opts?: AiOpts): Promise<{ role: string; subject: string; body: string; whatsapp: string } | null>;
   /** Rewrites the user's own email text per an instruction, keeping facts and {{placeholders}} unchanged. Returns null when no real AI is configured. */
   rewriteText?(text: string, instruction: string, opts?: AiOpts): Promise<string | null>;
   /** Rewrites a resume's text (layout, wording, grammar). Never adds facts. Returns null when no real AI is configured. */

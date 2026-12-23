@@ -23,10 +23,43 @@ const linkify = (t: string) => t.split(URL_RE).map((x, i) => i % 2 ? <a key={i} 
 
 const BULLET = /^\s*(?:[-•*·▪●]|\d{1,2}[.)])\s+(\S.*)$/;
 const KV = /^\s*([A-Za-z][A-Za-z0-9 /&+().,'-]{1,38}?)\s*:\s+(\S.*)$/;
-type Blk = { t: 'p'; x: string } | { t: 'ul'; x: string[] } | { t: 'kv'; x: [string, string][] };
+type Blk = { t: 'p'; x: string } | { t: 'ul'; x: string[] } | { t: 'kv'; x: [string, string][] }
+  | { t: 'steps'; x: [string, string][] } | { t: 'cta'; x: string } | { t: 'sign'; x: string } | { t: 'foot'; x: string };
+
+const FOOT_RE = /\b(unsubscribe|view (?:this )?(?:email )?in (?:your )?browser|manage (?:your )?(?:preferences|subscription)|privacy policy)\b/i;
+/**
+ * Newsletters often arrive as ONE flat line: "● " bullets, "01 / 02 / 03" steps and a call-to-action, all separated only by runs of spaces.
+ * When the text looks like that, rebuild it as lead paragraph, bullets, numbered steps, button, sign-off and footer. Display only.
+ */
+function fromFlat(text: string): Blk[] | null {
+  const t = text.trim();
+  if (t.split('\n').filter((l) => l.trim()).length > 3 || !(/\S {3,}\S/.test(t) || /[●▪◆]/.test(t))) return null;
+  let s = t.replace(/\s*\n\s*/g, '   ')
+    .replace(/\s*[●▪◆]\s*/g, '\n- ')
+    .replace(/(?<=[.!?:])\s{2,}/g, '\n')
+    .replace(/\s{2,}/g, '\n');
+  // A bullet that swallowed the next sentence: keep the first sentence as the bullet, the rest becomes a paragraph.
+  s = s.split('\n').map((l) => { const m = l.length > 100 && l.startsWith('- ') ? l.match(/^(- [^.?!]{8,90}[.?!])\s+(\S.*)$/) : null; return m ? `${m[1]}\n${m[2]}` : l; }).join('\n');
+  const out: Blk[] = []; let ul: string[] | null = null; let st: [string, string][] | null = null; let foot: string[] | null = null;
+  const close = () => { if (ul) out.push({ t: 'ul', x: ul }); if (st) out.push({ t: 'steps', x: st }); ul = null; st = null; };
+  for (const l of s.split('\n').map((x) => x.trim()).filter(Boolean)) {
+    let m: RegExpMatchArray | null;
+    if (foot) { foot.push(l); continue; }
+    if ((m = l.match(/^- (\S.*)$/))) { if (!ul) { close(); ul = []; } ul.push(m[1]); continue; }
+    if ((m = l.match(/^(\d{2})[.)]?\s+(\S.*)$/))) { if (!st) { close(); st = []; } st.push([m[1], m[2]]); continue; }
+    close();
+    if (/^.{2,40}?\s*[→»›]$/.test(l)) { out.push({ t: 'cta', x: l }); continue; }
+    if ((m = l.match(new RegExp(`^(.*?)\\s*${FOOT_RE.source}(.*)$`, 'i')))) { if (m[1].trim()) out.push({ t: 'sign', x: m[1].trim() }); foot = [`${m[2]}${m[3]}`.trim()]; continue; }
+    out.push({ t: 'p', x: l });
+  }
+  close();
+  if (foot) out.push({ t: 'foot', x: foot.filter(Boolean).join('  ·  ') });
+  return out.length >= 3 ? out : null;
+}
 
 /** Turns plain text into paragraphs, bullet lists and "Label: value" tables. Display only: nothing is rewritten. */
 function toBlocks(text: string): Blk[] {
+  const flat = fromFlat(text); if (flat) return flat;
   // Another flattened-list shape: "item -" lines separated by lone "-" lines. Drop the dash noise and treat the short lines as bullets.
   if ((text.match(/^[ \t]*[-–•][ \t]*$/gm) ?? []).length >= 2) {
     const ls = text.split('\n').filter((l) => l.trim() && !/^[ \t]*[-–•][ \t]*$/.test(l)).map((l) => l.replace(/\s+[-–]\s*$/, '').trim());
@@ -63,6 +96,10 @@ function MailBody({ text }: { text: string }) {
   return (
     <div className="mbody">
       {toBlocks(main).map((b, i) => b.t === 'ul' ? <ul key={i} className={b.x.length >= 4 && b.x.every((x) => x.length <= 42) ? 'mgrid' : undefined}>{b.x.map((x, j) => <li key={j}>{linkify(x)}</li>)}</ul>
+        : b.t === 'steps' ? <ol key={i} className="msteps">{b.x.map(([n, x], j) => <li key={j}><b>{n}</b><span>{linkify(x)}</span></li>)}</ol>
+        : b.t === 'cta' ? <div key={i} className="mcta"><span>{b.x}</span></div>
+        : b.t === 'sign' ? <div key={i} className="msign">{b.x}</div>
+        : b.t === 'foot' ? <div key={i} className="mfoot">{b.x}</div>
         : b.t === 'kv' ? <dl key={i} className="mkv">{b.x.map(([k, v], j) => <div key={j}><dt>{k}</dt><dd>{linkify(v)}</dd></div>)}</dl>
         : <p key={i}>{linkify(b.x.replace(/ {2,}/g, ' '))}</p>)}
       {sig.length > 0 && <div className="msig">{sig.map((l, i) => <div key={i} className={i === 0 ? 'cl' : i === 1 ? 'nm' : ''}>{linkify(l)}</div>)}</div>}

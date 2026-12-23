@@ -1,6 +1,7 @@
 'use client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon, Pill } from '@/components/ui';
+import { fileToText } from '@/lib/contactFile';
 import { api, errText } from '@/lib/api';
 import { BrandMark } from '@/components/brand';
 
@@ -134,17 +135,19 @@ export default function Outreach() {
   const poN = parsed?.valid.filter((v) => isPO(v.email)).length ?? 0; const phN = parsed?.valid.filter((v) => v.phone).length ?? 0;
   const n = wa ? (parsed?.valid.length ?? 0) : (parsed?.valid.length ?? 0) - poN;
   const minutes = Math.max(1, Math.round((n * gap * 1.3) / 60));
+  const post = useMemo(() => { const p = text.split(/\r?\n/).filter((l) => !/[\w.+-]+@[\w-]+\.[\w.-]+/.test(l)).join('\n').trim(); return p.length >= 120 ? p.slice(0, 8000) : ''; }, [text]);
   const words = body.trim() ? body.trim().split(/\s+/).length : 0;
   const checks = [
     { ok: n > 0, t: n ? `${n} contact${n > 1 ? 's' : ''}` : 'Add contacts' }, { ok: !!resumeId, t: resumeId ? 'Resume' : 'Pick resume' },
-    { ok: name.trim().length > 0, t: 'Name' }, { ok: subject.trim().length >= 3 && body.trim().length >= 20, t: 'Message' }, { ok: n === poN && poN > 0 ? true : !!lim?.gmailConnected, t: lim?.gmailConnected ? 'Gmail' : 'Connect Gmail' },
+    { ok: true, t: name.trim() ? 'Name' : 'Name · auto' }, { ok: true, t: subject.trim().length >= 3 && body.trim().length >= 20 ? 'Message' : 'Message · AI writes' }, { ok: n === poN && poN > 0 ? true : !!lim?.gmailConnected, t: lim?.gmailConnected ? 'Gmail' : 'Connect Gmail' },
     ...(wa ? [{ ok: phN > 0, t: phN ? `${phN} on WhatsApp` : 'No phone numbers' }] : []),
   ];
-  const ready = n > 0 && !!resumeId && name.trim() && subject.trim().length >= 3 && body.trim().length >= 20;
+  const ready = n > 0 && !!resumeId;
+  const noMsg = subject.trim().length < 3 || body.trim().length < 20;
 
   async function draft() {
     setBusy('draft'); setErr('');
-    try { const d = await api<{ subject: string; body: string }>('/outreach/draft', { body: { role: role || undefined } }); setUndo(body.trim() ? body : null); setSubject(d.subject); setBody(d.body); setPrev(null); setAiNote('Fresh draft written by AI. Edit freely or enhance it.'); }
+    try { const d = await api<{ subject: string; body: string; role?: string; whatsapp?: string }>('/outreach/draft', { body: { role: role || undefined, post: post || undefined } }); setUndo(body.trim() ? body : null); setSubject(d.subject); setBody(d.body); setPrev(null); if (d.role && (post || !role.trim())) setRole(d.role); if (d.whatsapp) { setWaText(d.whatsapp); if (wa) setWaOpen(true); } setAiNote('Fresh draft written by AI. Edit freely or enhance it.'); }
     catch (e) { setErr(errText(e)); } finally { setBusy(''); }
   }
   async function enhance(action: string) {
@@ -167,7 +170,7 @@ export default function Outreach() {
       setConfirm({
         icon: '📨',
         title: 'Start campaign?',
-        message: `Message ${n} contact${n === 1 ? '' : 's'} one by one${wa ? ' by email and WhatsApp' : ' from your Gmail'} — about ${minutes} minute${minutes === 1 ? '' : 's'} in total, each with your resume attached.`,
+        message: `Message ${n} contact${n === 1 ? '' : 's'} one by one${wa ? ' by email and WhatsApp' : ' from your Gmail'} — about ${minutes} minute${minutes === 1 ? '' : 's'} in total, each with your resume attached.${noMsg ? ' You have not written a message, so AI will write one from your resume.' : ''}`,
         confirmLabel: 'Yes, start sending',
         confirmTone: 'primary',
         onConfirm: () => { setConfirm(null); _create(true); },
@@ -179,7 +182,10 @@ export default function Outreach() {
   async function _create(start: boolean) {
     setBusy(start ? 'start' : 'save'); setErr(''); setOk('');
     try {
-      const r = await api('/outreach/campaigns', { body: { name, subject, body, resumeId, includeExtraFiles: extra, gapSec: gap, recipientsText: text, start, whatsapp: wa, waText: waText.trim() || undefined } });
+      let subj = subject, bod = body, wat = waText.trim();
+      if (noMsg) { const d = await api<{ subject: string; body: string; role?: string; whatsapp?: string }>('/outreach/draft', { body: { role: role || undefined, post: post || undefined } }); subj = d.subject; bod = d.body; setSubject(subj); setBody(bod); if (d.role && !role.trim()) setRole(d.role); if (d.whatsapp && !wat) { wat = d.whatsapp; setWaText(wat); } setAiNote('You had not written a message, so AI drafted one from your resume. Edit it any time.'); }
+      const nm = name.trim() || `Outreach ${new Date().toLocaleDateString([], { day: 'numeric', month: 'short' })} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`; if (!name.trim()) setName(nm);
+      const r = await api('/outreach/campaigns', { body: { name: nm, subject: subj, body: bod, resumeId, includeExtraFiles: extra, gapSec: gap, recipientsText: text, start, whatsapp: wa, waText: wat || undefined } });
       setOk(start ? `Started: ${r.recipients} contact${r.recipients === 1 ? '' : 's'} are messaged one by one${wa ? ' (email + WhatsApp)' : ''}. Watch the live panel.${r.skippedPhoneOnly ? ` ${r.skippedPhoneOnly} phone-only contact${r.skippedPhoneOnly === 1 ? ' was' : 's were'} left out because WhatsApp is off.` : ''}` : `Saved as a draft with ${r.recipients} recipients.`);
       setLiveId(r.id); if (start) { setText(''); setParsed(null); setPrev(null); setTimeout(() => liveRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 300); }
       loadCamps(); loadLive(r.id); api('/outreach/limits').then(setLim);
@@ -202,7 +208,17 @@ export default function Outreach() {
   async function _act(id: string, what: 'start' | 'pause' | 'cancel' | 'retry') {
     setErr(''); try { await api(`/outreach/campaigns/${id}/${what}`, { body: {} }); await loadCamps(); setLiveId(id); await loadLive(id); } catch (e) { setErr(errText(e)); }
   }
-  function onFile(f?: File) { if (!f) return; const r = new FileReader(); r.onload = () => setText((t) => (t ? t + '\n' : '') + String(r.result ?? '')); r.readAsText(f); }
+  async function onFiles(list: FileList | null) {
+    const files = Array.from(list ?? []); if (!files.length) return; setErr(''); setOk(''); setBusy('file');
+    const add: string[] = []; const notes: string[] = []; const errs: string[] = [];
+    for (const f of files) {
+      try { const r = await fileToText(f); if (r.text.trim()) add.push(r.text.trim()); notes.push(r.found === null ? f.name : `${r.found} contact${r.found === 1 ? '' : 's'} from ${f.name}`); if (r.found === 0) errs.push(`${f.name}: no email addresses found in any column.`); }
+      catch (e) { errs.push(e instanceof Error ? e.message : `Could not read ${f.name}.`); }
+    }
+    if (add.length) setText((t) => (t.trim() ? t.trimEnd() + '\n' : '') + add.join('\n'));
+    if (notes.length && add.length) setOk(`Added ${notes.join(', ')}.`); if (errs.length) setErr(errs.join(' '));
+    setBusy('');
+  }
 
   const used = lim ? Math.min(100, Math.round((lim.sentLast24h / lim.dailyLimit) * 100)) : 0;
   const cur = useMemo(() => resumes.find((r) => String(r._id) === resumeId), [resumes, resumeId]);
@@ -260,26 +276,28 @@ export default function Outreach() {
 
           <textarea className="ou-ta" rows={10} value={text} onChange={(e) => setText(e.target.value)} placeholder={SAMPLE} aria-label="HR email addresses" />
           <div className="ou-row">
-            <input ref={file} type="file" accept=".csv,.txt,text/csv,text/plain" hidden onChange={(e) => { onFile(e.target.files?.[0]); e.target.value = ''; }} />
-            <button type="button" className="btn sm" onClick={() => file.current?.click()}><Icon name="file" size={12} />CSV / TXT</button>
+            <input ref={file} type="file" multiple accept=".csv,.tsv,.txt,.xlsx,.xlsm,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden onChange={(e) => { onFiles(e.target.files); e.target.value = ''; }} />
+            <button type="button" className="btn sm" onClick={() => file.current?.click()}><Icon name="file" size={12} />{busy === 'file' ? 'Reading…' : 'Excel / CSV / TXT'}</button>
             <button type="button" className="btn sm" onClick={() => setText(SAMPLE)}>Example</button>
             {text && <button type="button" className="btn sm" onClick={() => setText('')}>Clear</button>}
           </div>
+          {post && <div className="ou-row" style={{ alignItems: 'center', gap: 8 }}><span className="faint" style={{ flex: 1 }}>📄 Job post detected. AI reads it and writes the email and WhatsApp message for that role.</span><button type="button" className="btn sm primary" onClick={draft} disabled={!!busy}>{busy === 'draft' ? 'Writing…' : 'Write from this post'}</button></div>}
           {parsed ? (
             <div className="ou-parse">
               <div className="ou-row">
                 <Pill tone="ok">{parsed.valid.length} valid</Pill>
                 {parsed.duplicates > 0 && <Pill tone="gray">{parsed.duplicates} duplicate</Pill>}
-                {parsed.invalid.length > 0 && <Pill tone="bad">{parsed.invalid.length} skipped</Pill>}
+                {parsed.invalid.filter((i) => !/^No email/.test(i.reason)).length > 0 && <Pill tone="bad">{parsed.invalid.filter((i) => !/^No email/.test(i.reason)).length} skipped</Pill>}
+                {parsed.invalid.filter((i) => /^No email/.test(i.reason)).length > 0 && <Pill tone="gray">{parsed.invalid.filter((i) => /^No email/.test(i.reason)).length} lines without email ignored</Pill>}
                 {parsed.truncated > 0 && <Pill tone="warn">{parsed.truncated} over limit</Pill>}
                 {parsed.alreadyContacted.length > 0 && <Pill tone="warn">{parsed.alreadyContacted.length} contacted lately</Pill>}
                 {phN > 0 && <Pill tone={wa ? 'ok' : 'gray'}>📱 {phN} with phone</Pill>}
                 {poN > 0 && !wa && <Pill tone="warn">{poN} phone-only: turn on WhatsApp</Pill>}
               </div>
               <div className="ou-chips">{parsed.valid.slice(0, 60).map((v) => <span key={v.email} title={v.company ?? ''}>{who(v)}</span>)}{parsed.valid.length > 60 && <span>+{parsed.valid.length - 60}</span>}</div>
-              {parsed.invalid.length > 0 && <ul className="ou-bad">{parsed.invalid.slice(0, 3).map((i, k) => <li key={k}><code>{i.line}</code> {i.reason}</li>)}</ul>}
+              {parsed.invalid.some((i) => !/^No email/.test(i.reason)) && <ul className="ou-bad">{parsed.invalid.filter((i) => !/^No email/.test(i.reason)).slice(0, 3).map((i, k) => <li key={k}><code>{i.line}</code> {i.reason}</li>)}</ul>}
             </div>
-          ) : <p className="faint ou-hint">One per line: <code>hr@acme.com</code>, <code>Name &lt;hr@acme.com&gt;</code> or CSV <code>email, name, company</code>. Up to 100.</p>}
+          ) : <p className="faint ou-hint">Paste text or upload an Excel / CSV file with any column names: every email in it is found automatically. Up to 100 per campaign.</p>}
         </section>
 
         {/* ---------- column B: compose ---------- */}

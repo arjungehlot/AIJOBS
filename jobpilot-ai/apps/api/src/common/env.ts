@@ -43,12 +43,14 @@ export const env = {
   get envFilesLoaded() { return FOUND_ENV_FILES; },
   get autoRunEnabled() { return (process.env.AGENT_AUTORUN ?? 'true') !== 'false'; },
   /** Emails the HR-outreach feature may send per user per 24 hours (Gmail's own cap is far higher; this keeps outreach polite). */
-  get outreachDailyLimit() { return Math.max(1, Math.min(400, Number(process.env.OUTREACH_DAILY_LIMIT ?? 50) || 50)); },
+  get outreachDailyLimit() { return Math.max(1, Math.min(400, Number(process.env.OUTREACH_DAILY_LIMIT ?? 200) || 200)); },
   get googleClientId() { return process.env.GOOGLE_CLIENT_ID ?? ''; },
   get googleClientSecret() { return process.env.GOOGLE_CLIENT_SECRET ?? ''; },
   get gmailRedirectUri() { return (process.env.GMAIL_REDIRECT_URI ?? '').trim().replace(/^["']+|["']+$/g, '') || `http://localhost:${process.env.PORT ?? 4000}/api/v1/integrations/gmail/callback`; },
   /** Optional free keys from developer.adzuna.com. Adds India-wide listings. */
   /** Himalayas API key (optional, raises the rate limit). Accepts HIMALAYAS_API_KEY, or the name "Himalayas". */
+  /** Optional Jobicy Commercial API key: makes each listing's link the employer's own application page. Any of these names works. */
+  get jobicyKey() { return (process.env.JOBICY_API_KEY ?? process.env.JOBICY_KEY ?? process.env.JOBICY_TOKEN ?? process.env.JOBICY ?? process.env.Jobicy ?? '').trim().replace(/^["']+|["']+$/g, '').replace(/^Bearer\s+/i, ''); },
   get himalayasKey() { return (process.env.HIMALAYAS_API_KEY ?? process.env.Himalayas ?? process.env.HIMALAYAS ?? '').trim(); },
   get adzunaId() { return (process.env.ADZUNA_APP_ID ?? '').trim(); },
   get adzunaKey() { return (process.env.ADZUNA_APP_KEY ?? '').trim(); },

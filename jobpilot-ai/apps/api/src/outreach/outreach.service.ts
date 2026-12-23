@@ -7,7 +7,7 @@ import { AI_PROVIDER, AiProvider } from '../ai/ai.provider';
 import { AiSettingsService } from '../ai/ai-settings.service';
 import { AuditService } from '../audit/audit.service';
 import { env } from '../common/env';
-import { MAX_RECIPIENTS, fillTemplate, fillWa, isPhoneOnly, nextGapMs, parseRecipients, renderOutreachHtml, renderOutreachText, renderWhatsAppText, starterTemplate, urlsIn } from '../domain/outreach';
+import { MAX_RECIPIENTS, roleFromPost, fillTemplate, fillWa, isPhoneOnly, nextGapMs, parseRecipients, renderOutreachHtml, renderOutreachText, renderWhatsAppText, starterTemplate, urlsIn } from '../domain/outreach';
 import { WhatsappError, WhatsappService } from '../whatsapp/whatsapp.service';
 import { MAIL_PROVIDER, MailOutcomeUnknownError, MailProvider, MailRejectedError } from '../mail/mail.provider';
 import { GmailService } from '../mail/gmail.service';
@@ -18,7 +18,7 @@ import { OutreachCampaign, OutreachRecipient } from './outreach.schema';
 const oid = z.string().regex(/^[a-f0-9]{24}$/i);
 export const ParseDto = z.object({ text: z.string().max(60_000) });
 export const PreviewDto = z.object({ subject: z.string().max(300), body: z.string().max(8000), resumeId: oid.optional(), name: z.string().max(80).optional(), company: z.string().max(80).optional(), waText: z.string().max(1000).optional() });
-export const DraftDto = z.object({ role: z.string().trim().max(120).optional(), tone: z.enum(['professional', 'concise', 'friendly', 'technical']).default('professional') });
+export const DraftDto = z.object({ role: z.string().trim().max(120).optional(), post: z.string().max(8000).optional(), tone: z.enum(['professional', 'concise', 'friendly', 'technical']).default('professional') });
 export const ImageDto = z.object({ image: z.string().max(11_000_000).regex(/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/, 'Use a PNG, JPEG or WebP image') });
 export const ReplyDto = z.object({ threadId: z.string().regex(/^[a-f0-9]{8,32}$/i), tone: z.enum(['professional', 'concise', 'friendly', 'enthusiastic']).default('professional'), instruction: z.string().trim().max(300).optional() });
 export const EnhanceDto = z.object({ body: z.string().trim().min(20).max(8000), action: z.enum(['improve', 'shorter', 'friendlier', 'formal', 'confident', 'grammar']) });
@@ -73,12 +73,27 @@ export class OutreachService {
   async draft(userId: string, dto: z.infer<typeof DraftDto>) {
     const [u, resume] = await Promise.all([this.users.findById(userId).lean(), this.resumes.pick(userId)]);
     const name = u?.name ?? 'Candidate'; const skills = resume?.skills ?? [];
-    const base = starterTemplate({ name, role: dto.role, skills });
+    const post = (dto.post ?? '').trim().length >= 120 ? dto.post!.trim().slice(0, 6000) : '';
+    // A pasted job post: read it and write both the email and the WhatsApp intro for that exact role.
+    if (post && this.ai.draftFromPost) {
+      try {
+        const d = await this.ai.draftFromPost({ candidateName: name, skills: skills.slice(0, 12), resumeFacts: resume?.text?.slice(0, 3000), post, roleHint: dto.role });
+        if (d && d.body.trim().length > 40) return { subject: d.subject, body: this.withPlaceholders(d.body), role: d.role, whatsapp: this.cleanWa(d.whatsapp), source: this.ai.name };
+      } catch { /* fall back below */ }
+    }
+    const role = dto.role?.trim() || (post ? roleFromPost(post) : undefined);
+    const base = starterTemplate({ name, role, skills });
+    const wa = role ? `I'm *${name}*${skills.length ? `, working with ${skills.slice(0, 4).join(', ')}` : ''}. I'm interested in the *${role}* opening at *{{company}}*.` : undefined;
     try {
-      const d = await this.ai.draftEmail({ candidateName: name, jobTitle: dto.role || 'a suitable role', company: 'your company', tone: dto.tone, matchedSkills: skills.slice(0, 8), missingRequiredSkills: [], yearsExperience: 0, resumeAttached: true, signatureAppended: true, resumeFacts: resume?.text?.slice(0, 3000), jobExcerpt: 'General enquiry to an HR team about openings. No specific job post.' });
-      if (d.body && d.body.trim().length > 40) return { subject: d.subject || base.subject, body: this.withPlaceholders(d.body), source: this.ai.name };
+      const d = await this.ai.draftEmail({ candidateName: name, jobTitle: role || 'a suitable role', company: 'your company', tone: dto.tone, matchedSkills: skills.slice(0, 8), missingRequiredSkills: [], yearsExperience: 0, resumeAttached: true, signatureAppended: true, resumeFacts: resume?.text?.slice(0, 3000), jobExcerpt: post || 'General enquiry to an HR team about openings. No specific job post.' });
+      if (d.body && d.body.trim().length > 40) return { subject: d.subject || base.subject, body: this.withPlaceholders(d.body), role, whatsapp: wa, source: this.ai.name };
     } catch { /* fall back to the plain starter below */ }
-    return { ...base, source: 'template' };
+    return { ...base, role, whatsapp: wa, source: 'template' };
+  }
+  /** WhatsApp middle text: no greeting or sign-off (they are added around it), within the 1000-character limit. */
+  private cleanWa(t: string) {
+    const x = (t ?? '').trim().replace(/^(hello|hi|dear)[^\n.!,]*[,.!]?\s*/i, '').replace(/\byour company\b/gi, '{{company}}').slice(0, 600).trim();
+    return x || undefined;
   }
   /** Makes sure the greeting and company are personalised per recipient even when the model wrote generic text. */
   private withPlaceholders(b: string) {
@@ -266,7 +281,7 @@ export class OutreachService {
     try {
       const meta = await this.resumes.pick(userId, c.resumeId ? String(c.resumeId) : undefined);
       const text = renderWhatsAppText({ recipientName: r.name, company: r.company, senderName: ctx.u.name, skills: meta?.skills, links: urlsIn(ctx.signature), custom: c.waText ? fillWa(c.waText, r) : undefined });
-      const first = r.name?.trim() ? r.name.trim().split(/\s+/)[0] : 'there';
+      const first = r.name?.trim() ? r.name.trim().split(/\s+/)[0] : 'Hiring Team';
       const out = await this.wa.send({ to: rec.phone, text, resume: ctx.resume, key: rec.key, vars: [first, ctx.u.name, r.company?.trim() || 'your company', ''] });
       rec.waStatus = 'sent'; rec.waSentAt = new Date(); rec.waMessageId = out.messageId; rec.waError = undefined;
       if (phoneOnly) { rec.status = 'sent'; rec.sentAt = new Date(); rec.error = undefined; }

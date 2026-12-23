@@ -75,7 +75,7 @@ export default function Agent() {
             <div className="ag-modes">
               {MODES.map((m) => (
                 <button key={m.id} onClick={() => save({ mode: m.id })} aria-pressed={c.mode === m.id} className={c.mode === m.id ? 'on' : ''}>
-                  <span className="mi"><Icon name={m.ic} size={15} /></span><b>{m.t}</b><small>{m.d}</small>
+                  <span className="mi"><Icon name={m.ic} size={15} /></span><b>{m.t}</b><i className="rd" aria-hidden="true" /><small>{m.d}</small>
                 </button>))}
             </div>
           </section>
@@ -83,12 +83,15 @@ export default function Agent() {
           <section className="card ag-card">
             <div className="ag-h"><h2>Safety limits</h2><small>Hard rules the agent can never exceed</small></div>
             <div className="ag-nums">
-              <label>Minimum match score{num('minScore', 0, 100, 'pts')}</label>
-              <label>Auto-send threshold{num('autoSendMinScore', 0, 100, 'pts')}</label>
-              <label>Max per day{num('maxPerDay', 0, 50, '/ day')}</label>
-              <label>Max per company{num('maxPerCompany30d', 0, 10, '/ 30 d')}</label>
-              <label>Run window starts{num('windowStartHour', 0, 23, 'h')}</label>
-              <label>Run window ends{num('windowEndHour', 0, 24, 'h')}</label>
+              <div className="ag-grp"><h4>Scoring</h4>
+                <label>Minimum match score{num('minScore', 0, 100, 'pts')}</label>
+                <label>Auto-send threshold{num('autoSendMinScore', 0, 100, 'pts')}</label></div>
+              <div className="ag-grp"><h4>Volume</h4>
+                <label>Max per day{num('maxPerDay', 0, 50, '/ day')}</label>
+                <label>Max per company{num('maxPerCompany30d', 0, 10, '/ 30 d')}</label></div>
+              <div className="ag-grp"><h4>Run window</h4>
+                <label>Starts at{num('windowStartHour', 0, 23, 'h')}</label>
+                <label>Ends at{num('windowEndHour', 0, 24, 'h')}</label></div>
             </div>
             <Sw v={!!c.autoSendEnabled} on={(b) => save({ autoSendEnabled: b })} label="Let the agent send emails by itself" hint="Autonomous mode only, and only for jobs scoring at or above the auto-send threshold." />
             {c.autoSendEnabled && mail?.mailMode !== 'gmail' && <div className="msg warn" style={{ margin: 0 }}>MAIL_PROVIDER is not “gmail”, so nothing will really be sent. Drafts are still created.</div>}
@@ -113,8 +116,8 @@ export default function Agent() {
           </section>
 
           <section className="card ag-card">
-            <div className="ag-h"><h2>Recent runs</h2></div>
-            {runs.length === 0 ? <div className="faint">No runs yet.</div> : <div className="ag-runs">{runs.slice(0, 5).map((r) => (
+            <div className="ag-h"><h2>Recent runs</h2>{runs.length > 0 && <small>Last {Math.min(runs.length, 8)}</small>}</div>
+            {runs.length === 0 ? <div className="faint">No runs yet.</div> : <div className="ag-runs">{runs.slice(0, 8).map((r) => (
               <div key={r._id} className="ag-run">
                 <span className={`pill ${r.kind === 'dry_run' ? 'gray' : 'ok'}`}>{r.kind === 'dry_run' ? 'Dry' : 'Live'}</span>
                 <span className="sm">{Object.entries(r.summary).map(([k, v]) => `${v} ${ACT[k]?.l.toLowerCase() ?? k}`).join(' · ') || 'No jobs evaluated'}</span>

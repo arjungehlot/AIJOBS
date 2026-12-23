@@ -10,7 +10,7 @@ import { CareerProfile } from '../career-profiles/career-profile.schema';
 import { extractSkills } from '../domain/ats';
 import { dedupeKey } from '../domain/dedupe';
 import { env } from '../common/env';
-import { PARSERS, fromAdzuna, RawJob, SOURCES, SourceId, findApplyEmail, findPhone, isFresh, relevance, sourceUrl, externalSearchLinks } from '../domain/job-sources';
+import { PARSERS, fromAdzuna, fromHn, RawJob, SOURCES, SourceId, findApplyEmail, findPhone, isFresh, relevance, sourceUrl, externalSearchLinks } from '../domain/job-sources';
 import { scoreMatch } from '../domain/scoring';
 import { COUNTRIES, inCountries } from '../domain/countries';
 import { Application } from '../applications/application.schema';
@@ -28,6 +28,8 @@ export const DiscoverDto = z.object({
   countries: z.array(z.string().length(2).transform((c) => c.toUpperCase())).max(40).optional(),
   /** Keep postings that name no country ("Remote", "Worldwide") when a country filter is on. */
   includeWorldwide: z.boolean().default(true),
+  /** Keep only postings that state an apply email or a phone number, so every result can be emailed or messaged. */
+  contactOnly: z.boolean().default(false),
 });
 /** "Frontend developer, full stack developer / software developer" becomes three separate searches (max 5). */
 export function splitRoles(q?: string | null): string[] {
@@ -57,6 +59,7 @@ export const CREDITS: Record<SourceId, { name: string; url: string }> = {
   himalayas: { name: 'Himalayas', url: 'https://himalayas.app' },
   themuse: { name: 'The Muse', url: 'https://www.themuse.com' },
   adzuna: { name: 'Adzuna India', url: 'https://www.adzuna.in' },
+  hn: { name: 'Hacker News · Who is hiring', url: 'https://news.ycombinator.com' },
 };
 const available = () => SOURCES.filter((id) => id !== 'adzuna' || env.adzunaConfigured);
 
@@ -91,6 +94,23 @@ export class DiscoveryService {
     const j: any = await this.jobs.findOneAndUpdate({ _id: dto.jobId, userId }, { ...(Object.keys(set).length ? { $set: set } : {}), ...(Object.keys(unset).length ? { $unset: unset } : {}) }, { new: true }).lean();
     if (!j) throw new NotFoundException('Job not found');
     return { applicationEmail: j.applicationEmail ?? null, contactPhone: j.contactPhone ?? null, applyMethod: j.applicationEmail ? 'email' : 'link' };
+  }
+
+
+  /** The newest "Who is hiring?" threads (this month and last) and their top-level comments. */
+  private async fetchHn(): Promise<RawJob[]> {
+    const H = { 'user-agent': UA, accept: 'application/json' };
+    const get = async (u: string) => { const r = await fetch(u, { headers: H, signal: AbortSignal.timeout(25_000) }); if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json() as Promise<any>; };
+    const list = await get(sourceUrl('hn', ''));
+    const threads = (list.hits ?? []).filter((h: any) => /who is hiring/i.test(h.title ?? '') && !/wants to be hired|freelancer/i.test(h.title ?? '')).slice(0, 2);
+    const out: RawJob[] = [];
+    for (const t of threads) {
+      for (let page = 0; page < 3; page++) {
+        const j = await get(`https://hn.algolia.com/api/v1/search_by_date?tags=comment,story_${encodeURIComponent(t.objectID)}&hitsPerPage=1000&page=${page}`);
+        out.push(...fromHn(j)); if ((j.hits?.length ?? 0) < 1000) break;
+      }
+    }
+    return out;
   }
 
   sources() { return available().map((id) => ({ id, ...CREDITS[id] })); }
@@ -148,7 +168,8 @@ export class DiscoveryService {
     const fetched = await Promise.all(ids.map(async (id) => {
       const done = (r: { id: SourceId; ok: boolean; error?: string; jobs: RawJob[] }) => { fetchedN++; report(6 + Math.round((fetchedN / ids.length) * 24), r.ok ? `${CREDITS[id].name}: ${r.jobs.length} openings found` : `${CREDITS[id].name}: unavailable (${r.error})`); return r; };
       try {
-        const keys = { adzunaId: env.adzunaId, adzunaKey: env.adzunaKey };
+        if (id === 'hn') return done({ id, ok: true, jobs: await this.fetchHn() });
+        const keys = { adzunaId: env.adzunaId, adzunaKey: env.adzunaKey, jobicyKey: env.jobicyKey };
         // Adzuna is one country per request: ask for every chosen country it covers (India when none chosen).
         const adz = id === 'adzuna' ? (wanted.map((c) => COUNTRIES.find((x) => x.code === c)?.adzuna).filter(Boolean) as string[]) : [];
         // Sources that take a text query are asked once per role. The others return one general feed.
@@ -160,9 +181,9 @@ export class DiscoveryService {
         if (!calls.length) return done({ id, ok: true, jobs: [] }); // chosen countries are not covered by this source
         const results = await Promise.allSettled(calls.map(async (c) => {
           const hdrs: Record<string, string> = { 'user-agent': UA, accept: 'application/json' };
-          const authed = id === 'himalayas' && !!env.himalayasKey; if (authed) hdrs.authorization = `Bearer ${env.himalayasKey}`;
+          const authKey = id === 'himalayas' ? env.himalayasKey : id === 'jobicy' ? env.jobicyKey : ''; const authed = !!authKey; if (authed) hdrs.authorization = `Bearer ${authKey}`;
           let res = await fetch(c.url, { headers: hdrs, signal: AbortSignal.timeout(20_000) });
-          if (res.status === 401 && authed) { delete hdrs.authorization; res = await fetch(c.url, { headers: hdrs, signal: AbortSignal.timeout(20_000) }); } // the key was rejected: the public feed still works without it
+          if ([401, 402, 403].includes(res.status) && authed) { delete hdrs.authorization; res = await fetch(c.url, { headers: hdrs, signal: AbortSignal.timeout(20_000) }); } // key rejected or wallet empty: the public feed still works without it
           if ((res.status === 400 || res.status === 404) && c.plain !== c.url && id !== 'adzuna') res = await fetch(c.plain, { headers: { 'user-agent': UA, accept: 'application/json' }, signal: AbortSignal.timeout(20_000) }); // this board rejects the text query: take its general feed and filter here
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const json = await res.json();
@@ -179,12 +200,13 @@ export class DiscoveryService {
     const bad = profile.excludedKeywords.map((k) => k.toLowerCase());
     const seen = new Set<string>();
     const maxAge = dto.maxAgeDays ?? 5;
-    let staleSkipped = 0; let countrySkipped = 0; const nowD = new Date();
+    let staleSkipped = 0; let countrySkipped = 0; let noContactSkipped = 0; const nowD = new Date();
     const relFor = (j: RawJob) => Math.max(...roles.map((role) => relevance(j, { titles: [], skills: profile.skills, query: role })), 0);
     const candidates = fetched.flatMap((f) => f.jobs).filter((j) => {
       const k = `${j.source}:${j.providerJobId}`; if (seen.has(k)) return false; seen.add(k);
       if (!isFresh(j.postedAt, maxAge, nowD)) { staleSkipped++; return false; }
       if (!inCountries(j.location, wanted, dto.includeWorldwide ?? true)) { countrySkipped++; return false; }
+      if (dto.contactOnly && !(j.applicationEmail || findApplyEmail(j.description) || findPhone(j.description ?? ''))) { noContactSkipped++; return false; }
       if (excl.includes(j.company.toLowerCase())) return false;
       const hay = `${j.title} ${j.description}`.toLowerCase();
       return !bad.some((w) => hay.includes(w));
@@ -264,11 +286,12 @@ export class DiscoveryService {
       if (!env.adzunaConfigured) hints.push('Most free job boards list very few jobs in India. Add the free Adzuna keys (ADZUNA_APP_ID and ADZUNA_APP_KEY) on the server to search Indian openings.');
       if (countrySkipped > candidates.length * 2) hints.push(`${countrySkipped} openings were outside your chosen countries. Remote-worldwide roles are kept; widen "Posted within" to 14 days for more.`);
     }
+    if (dto.contactOnly) hints.push(candidates.length ? `Showing only openings that state an email or phone (${noContactSkipped} without contact details hidden). Most job boards never publish HR contacts; Hacker News Who-is-hiring posts usually do.` : `None of the openings stated an email or phone (${noContactSkipped} hidden). Tick the Hacker News source, widen Posted within to 14-30 days, or search a broader role.`);
     if (staleSkipped > candidates.length) hints.push(`${staleSkipped} openings were older than ${maxAge} days. Try "Posted within" 14 or 30 days.`);
     const appRows = await this.apps.find({ userId, jobId: { $in: stored.map((x) => x.id) } }).select('jobId status sentAt lastError').lean();
     const appBy = new Map(appRows.map((a: any) => [String(a.jobId), a]));
     return {
-      query: q, roles, aiRoles, aiRoleNote, rankNote, aiRanked, hints, staleSkipped, countrySkipped, countries: wanted, maxAgeDays: maxAge, scanned: fetched.reduce((n, f) => n + f.jobs.length, 0), relevant: candidates.length, sources: sourceReport, aiNote,
+      query: q, roles, aiRoles, aiRoleNote, rankNote, aiRanked, hints, staleSkipped, countrySkipped, noContactSkipped, countries: wanted, maxAgeDays: maxAge, scanned: fetched.reduce((n, f) => n + f.jobs.length, 0), relevant: candidates.length, sources: sourceReport, aiNote,
       items: stored.map((s) => ({
         jobId: String(s.id), isNew: s.isNew, source: s.row.j.source, company: s.row.j.company, title: s.row.j.title, location: s.row.j.location ?? null, workMode: s.row.j.workMode ?? null,
         score: s.row.report.score, recommendation: s.row.report.recommendation, matched: s.row.report.matchedRequired, missing: s.row.report.missingRequired,
