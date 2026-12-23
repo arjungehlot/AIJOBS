@@ -19,6 +19,12 @@ export class OutreachCampaign {
   @Prop() note?: string;
   /** Also send each person a WhatsApp message with the resume attached (needs the WhatsApp API keys). */
   @Prop({ default: false }) whatsapp: boolean;
+  /** False for a WhatsApp-only campaign. */
+  @Prop({ default: true }) email: boolean;
+  /** The user chose to send even to people contacted in the last 60 days. */
+  @Prop({ default: false }) allowRepeat: boolean;
+  /** Removed from the lists. Its send history is kept for the 60-day rule and the daily limit. */
+  @Prop({ default: false }) deleted: boolean;
   /** Optional custom middle part of the WhatsApp message; {{name}} {{first_name}} {{company}} are filled. */
   @Prop({ maxlength: 1000 }) waText?: string;
 }
@@ -41,6 +47,8 @@ export class OutreachRecipient {
   @Prop() threadId?: string;
   /** International digits, no +. */
   @Prop() phone?: string;
+  /** Set when this person was contacted on WhatsApp only, so it does not count as an email. */
+  @Prop() waOnly?: boolean;
   @Prop({ enum: ['sent', 'failed'] }) waStatus?: string;
   @Prop() waError?: string;
   @Prop() waSentAt?: Date;

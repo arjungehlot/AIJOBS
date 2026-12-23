@@ -4,31 +4,11 @@ import { Icon, Pill } from '@/components/ui';
 import { fileToText } from '@/lib/contactFile';
 import { api, errText } from '@/lib/api';
 import { BrandMark } from '@/components/brand';
-
-/** Attractive confirmation modal — replaces browser window.confirm(). */
-function ConfirmModal({ icon, title, message, confirmLabel, confirmTone, onConfirm, onCancel }: {
-  icon: string; title: string; message: string; confirmLabel: string; confirmTone: 'primary' | 'danger';
-  onConfirm: () => void; onCancel: () => void;
-}) {
-  useEffect(() => {
-    const h = (e: KeyboardEvent) => { if (e.key === 'Escape') onCancel(); if (e.key === 'Enter') onConfirm(); };
-    window.addEventListener('keydown', h); return () => window.removeEventListener('keydown', h);
-  }, [onConfirm, onCancel]);
-  return (
-    <div className="ou-modal" role="dialog" aria-modal="true" aria-label={title} onClick={onCancel}
-      style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999 }}>
-      <div className="ou-confirm-box" onClick={(e) => e.stopPropagation()}>
-        <div className="ou-confirm-icon">{icon}</div>
-        <h3 className="ou-confirm-title">{title}</h3>
-        <p className="ou-confirm-msg">{message}</p>
-        <div className="ou-confirm-btns">
-          <button type="button" className="btn" onClick={onCancel}>Cancel</button>
-          <button type="button" className={`btn ${confirmTone === 'danger' ? 'ou-btn-danger' : 'primary'}`} onClick={onConfirm} autoFocus>{confirmLabel}</button>
-        </div>
-      </div>
-    </div>
-  );
-}
+import { Connections } from './connect';
+import { Flight } from './flight';
+import { ConfirmModal } from './confirm';
+import Link from 'next/link';
+import './outreach.css';
 
 type Rec = { email: string; phone?: string; name?: string; company?: string };
 const isPO = (e: string) => e.endsWith('@phone.jobpilot.invalid');
@@ -59,19 +39,22 @@ export default function Outreach() {
   const [text, setText] = useState(''); const [parsed, setParsed] = useState<Parsed | null>(null);
   const [resumes, setResumes] = useState<any[]>([]); const [resumeId, setResumeId] = useState('');
   const [name, setName] = useState(''); const [role, setRole] = useState(''); const [subject, setSubject] = useState(''); const [body, setBody] = useState('');
-  const [gap, setGap] = useState(45); const [extra, setExtra] = useState(true);
+  const [force, setForce] = useState(false); const [gap, setGap] = useState(45); const [extra, setExtra] = useState(true);
   const [lim, setLim] = useState<any>(null); const [camps, setCamps] = useState<Camp[]>([]);
   const [liveId, setLiveId] = useState<string | null>(null); const [live, setLive] = useState<any>(null);
   const [prev, setPrev] = useState<{ subject: string; html: string; whatsapp?: string; resumeName?: string | null } | null>(null); const [prevTab, setPrevTab] = useState<'email' | 'wa'>('email');
-  const [wa, setWa] = useState(false); const [waText, setWaText] = useState(''); const [waOpen, setWaOpen] = useState(false);
+  const [channel, setChannel] = useState<'email' | 'wa' | 'both'>('email'); const wa = channel !== 'email'; const mail = channel !== 'wa'; const [waText, setWaText] = useState(''); const [waOpen, setWaOpen] = useState(false);
   const [busy, setBusy] = useState(''); const [err, setErr] = useState(''); const [ok, setOk] = useState('');
   const [undo, setUndo] = useState<string | null>(null); const [aiNote, setAiNote] = useState('');
   const [confirm, setConfirm] = useState<{ icon: string; title: string; message: string; confirmLabel: string; confirmTone: 'primary' | 'danger'; onConfirm: () => void } | null>(null);
   const [shot, setShot] = useState<string | null>(null); const [found, setFound] = useState<Found | null>(null); const [pick, setPick] = useState<Set<string>>(new Set()); const [drag, setDrag] = useState(false); const [secs, setSecs] = useState(0);
   const file = useRef<HTMLInputElement>(null); const imgIn = useRef<HTMLInputElement>(null); const bodyRef = useRef<HTMLTextAreaElement>(null); const liveRef = useRef<HTMLElement>(null);
 
+  const loadLimits = useCallback(() => { api('/outreach/limits').then(setLim).catch(() => undefined); }, []);
   const loadCamps = useCallback(() => api<Camp[]>('/outreach/campaigns').then(setCamps).catch(() => undefined), []);
   const loadLive = useCallback((id: string) => api(`/outreach/campaigns/${id}`).then(setLive).catch(() => undefined), []);
+  // Opened from the Campaigns page with ?c=<id>: show that campaign in the live panel.
+  useEffect(() => { const id = new URLSearchParams(window.location.search).get('c'); if (id) setLiveId(id); }, []);
   useEffect(() => {
     api<any[]>('/resumes').then((r) => { const withFile = r.filter((x) => (x.fileSize ?? 0) > 0); setResumes(withFile); if (withFile[0]) setResumeId(String(withFile[0]._id)); }).catch(() => undefined);
     api('/outreach/limits').then(setLim).catch(() => undefined); loadCamps();
@@ -113,7 +96,7 @@ export default function Outreach() {
         new Promise<never>((_, rej) => setTimeout(() => rej(new Error('Reading took too long. Try a smaller crop of the screenshot, or try again.')), 45_000)),
       ]);
       if (!r.valid.length) { setErr('No emails or phone numbers were found in that image. Try a sharper or larger screenshot.'); return; }
-      if (r.valid.some((v) => v.phone) && lim?.whatsapp?.configured) setWa(true);
+      if (r.valid.some((v) => v.phone) && lim?.whatsapp?.configured) setChannel((c) => (c === 'email' ? 'both' : c));
       // Auto-insert new (non-already-contacted) emails straight into the textarea.
       const newEmails = r.valid.filter((v) => !r.alreadyContacted.includes(v.email));
       const lines = newEmails.map(line);
@@ -133,21 +116,24 @@ export default function Outreach() {
   }
 
   const poN = parsed?.valid.filter((v) => isPO(v.email)).length ?? 0; const phN = parsed?.valid.filter((v) => v.phone).length ?? 0;
-  const n = wa ? (parsed?.valid.length ?? 0) : (parsed?.valid.length ?? 0) - poN;
+  const n = !mail ? phN : wa ? (parsed?.valid.length ?? 0) : (parsed?.valid.length ?? 0) - poN;
   const minutes = Math.max(1, Math.round((n * gap * 1.3) / 60));
   const post = useMemo(() => { const p = text.split(/\r?\n/).filter((l) => !/[\w.+-]+@[\w-]+\.[\w.-]+/.test(l)).join('\n').trim(); return p.length >= 120 ? p.slice(0, 8000) : ''; }, [text]);
   const words = body.trim() ? body.trim().split(/\s+/).length : 0;
+  const waLinked = !!lim?.whatsapp?.configured;
   const checks = [
-    { ok: n > 0, t: n ? `${n} contact${n > 1 ? 's' : ''}` : 'Add contacts' }, { ok: !!resumeId, t: resumeId ? 'Resume' : 'Pick resume' },
-    { ok: true, t: name.trim() ? 'Name' : 'Name · auto' }, { ok: true, t: subject.trim().length >= 3 && body.trim().length >= 20 ? 'Message' : 'Message · AI writes' }, { ok: n === poN && poN > 0 ? true : !!lim?.gmailConnected, t: lim?.gmailConnected ? 'Gmail' : 'Connect Gmail' },
-    ...(wa ? [{ ok: phN > 0, t: phN ? `${phN} on WhatsApp` : 'No phone numbers' }] : []),
+    { ok: n > 0, t: n ? `${n} contact${n > 1 ? 's' : ''}` : !mail ? 'Add phone numbers' : 'Add contacts' }, { ok: !!resumeId, t: resumeId ? 'Resume' : 'Pick resume' },
+    { ok: true, t: name.trim() ? 'Name' : 'Name · auto' },
+    ...(mail ? [{ ok: true, t: subject.trim().length >= 3 && body.trim().length >= 20 ? 'Message' : 'Message · AI writes' }, { ok: n === poN && poN > 0 ? true : !!lim?.gmailConnected, t: lim?.gmailConnected ? 'Gmail' : 'Connect Gmail' }]
+      : [{ ok: true, t: waText.trim() ? 'Message' : 'Message · auto' }]),
+    ...(wa ? [{ ok: waLinked && phN > 0, t: !waLinked ? 'Connect WhatsApp' : phN ? `${phN} on WhatsApp` : 'No phone numbers' }] : []),
   ];
-  const ready = n > 0 && !!resumeId;
-  const noMsg = subject.trim().length < 3 || body.trim().length < 20;
+  const ready = n > 0 && !!resumeId && (mail || waLinked);
+  const noMsg = mail && (subject.trim().length < 3 || body.trim().length < 20);
 
   async function draft() {
     setBusy('draft'); setErr('');
-    try { const d = await api<{ subject: string; body: string; role?: string; whatsapp?: string }>('/outreach/draft', { body: { role: role || undefined, post: post || undefined } }); setUndo(body.trim() ? body : null); setSubject(d.subject); setBody(d.body); setPrev(null); if (d.role && (post || !role.trim())) setRole(d.role); if (d.whatsapp) { setWaText(d.whatsapp); if (wa) setWaOpen(true); } setAiNote('Fresh draft written by AI. Edit freely or enhance it.'); }
+    try { const d = await api<{ subject: string; body: string; role?: string; whatsapp?: string }>('/outreach/draft', { body: { role: role || undefined, post: post || undefined } }); setUndo(body.trim() ? body : null); setSubject(d.subject); setBody(d.body); setPrev(null); if (d.role && (post || !role.trim())) setRole(d.role); if (d.whatsapp) { setWaText(d.whatsapp); if (wa) setWaOpen(true); } setAiNote(mail ? 'Fresh draft written by AI. Edit freely or enhance it.' : d.whatsapp ? 'WhatsApp message written by AI. Edit it freely.' : 'Type the role you want, then press the AI button.'); }
     catch (e) { setErr(errText(e)); } finally { setBusy(''); }
   }
   async function enhance(action: string) {
@@ -163,14 +149,14 @@ export default function Outreach() {
   }
   async function preview() {
     setBusy('prev'); setErr('');
-    try { setPrev(await api('/outreach/preview', { body: { subject, body, resumeId: resumeId || undefined, waText: waText.trim() || undefined } })); setPrevTab('email'); } catch (e) { setErr(errText(e)); } finally { setBusy(''); }
+    try { setPrev(await api('/outreach/preview', { body: { subject, body, resumeId: resumeId || undefined, waText: waText.trim() || undefined } })); setPrevTab(mail ? 'email' : 'wa'); } catch (e) { setErr(errText(e)); } finally { setBusy(''); }
   }
   async function create(start: boolean) {
     if (start) {
       setConfirm({
         icon: '📨',
         title: 'Start campaign?',
-        message: `Message ${n} contact${n === 1 ? '' : 's'} one by one${wa ? ' by email and WhatsApp' : ' from your Gmail'} — about ${minutes} minute${minutes === 1 ? '' : 's'} in total, each with your resume attached.${noMsg ? ' You have not written a message, so AI will write one from your resume.' : ''}`,
+        message: `Message ${n} contact${n === 1 ? '' : 's'} one by one${!mail ? ' on WhatsApp only (no email)' : wa ? ' by email and WhatsApp' : ' from your Gmail'} — about ${minutes} minute${minutes === 1 ? '' : 's'} in total, each with your resume attached.${force ? ' People contacted in the last 60 days will get it AGAIN; repeat messages can get your number blocked.' : ''}${noMsg ? ' You have not written a message, so AI will write one from your resume.' : ''}`,
         confirmLabel: 'Yes, start sending',
         confirmTone: 'primary',
         onConfirm: () => { setConfirm(null); _create(true); },
@@ -185,9 +171,9 @@ export default function Outreach() {
       let subj = subject, bod = body, wat = waText.trim();
       if (noMsg) { const d = await api<{ subject: string; body: string; role?: string; whatsapp?: string }>('/outreach/draft', { body: { role: role || undefined, post: post || undefined } }); subj = d.subject; bod = d.body; setSubject(subj); setBody(bod); if (d.role && !role.trim()) setRole(d.role); if (d.whatsapp && !wat) { wat = d.whatsapp; setWaText(wat); } setAiNote('You had not written a message, so AI drafted one from your resume. Edit it any time.'); }
       const nm = name.trim() || `Outreach ${new Date().toLocaleDateString([], { day: 'numeric', month: 'short' })} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`; if (!name.trim()) setName(nm);
-      const r = await api('/outreach/campaigns', { body: { name: nm, subject: subj, body: bod, resumeId, includeExtraFiles: extra, gapSec: gap, recipientsText: text, start, whatsapp: wa, waText: wat || undefined } });
-      setOk(start ? `Started: ${r.recipients} contact${r.recipients === 1 ? '' : 's'} are messaged one by one${wa ? ' (email + WhatsApp)' : ''}. Watch the live panel.${r.skippedPhoneOnly ? ` ${r.skippedPhoneOnly} phone-only contact${r.skippedPhoneOnly === 1 ? ' was' : 's were'} left out because WhatsApp is off.` : ''}` : `Saved as a draft with ${r.recipients} recipients.`);
-      setLiveId(r.id); if (start) { setText(''); setParsed(null); setPrev(null); setTimeout(() => liveRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 300); }
+      const r = await api('/outreach/campaigns', { body: { name: nm, email: mail, subject: mail ? subj : '', body: mail ? bod : '', resumeId, includeExtraFiles: extra, gapSec: gap, force, recipientsText: text, start, whatsapp: wa, waText: wat || undefined } });
+      setOk(start ? `Started: ${r.recipients} contact${r.recipients === 1 ? '' : 's'} are messaged one by one${!mail ? ' (WhatsApp only)' : wa ? ' (email + WhatsApp)' : ''}. Watch the live panel.${r.skippedPhoneOnly ? ` ${r.skippedPhoneOnly} phone-only contact${r.skippedPhoneOnly === 1 ? ' was' : 's were'} left out because WhatsApp is off.` : ''}${r.skippedNoPhone ? ` ${r.skippedNoPhone} without a phone number left out.` : ''}` : `Saved as a draft with ${r.recipients} recipients.`);
+      setLiveId(r.id); if (start) { setForce(false); setText(''); setParsed(null); setPrev(null); setTimeout(() => liveRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 300); }
       loadCamps(); loadLive(r.id); api('/outreach/limits').then(setLim);
     } catch (e) { setErr(errText(e)); } finally { setBusy(''); }
   }
@@ -207,6 +193,17 @@ export default function Outreach() {
   }
   async function _act(id: string, what: 'start' | 'pause' | 'cancel' | 'retry') {
     setErr(''); try { await api(`/outreach/campaigns/${id}/${what}`, { body: {} }); await loadCamps(); setLiveId(id); await loadLive(id); } catch (e) { setErr(errText(e)); }
+  }
+  function resendSkipped(id: string, count: number) {
+    setConfirm({
+      icon: '🔁', title: `Send again to ${count} contact${count === 1 ? '' : 's'}?`,
+      message: 'They were already contacted in the last 60 days, so they will get a second message with your resume. Repeat messages can get a WhatsApp number blocked. Sending starts now.',
+      confirmLabel: 'Yes, send again', confirmTone: 'primary',
+      onConfirm: async () => {
+        setConfirm(null); setErr('');
+        try { await api(`/outreach/campaigns/${id}/resend-skipped`, { body: {} }); await loadCamps(); await loadLive(id); } catch (e) { setErr(errText(e)); }
+      },
+    });
   }
   async function onFiles(list: FileList | null) {
     const files = Array.from(list ?? []); if (!files.length) return; setErr(''); setOk(''); setBusy('file');
@@ -229,22 +226,26 @@ export default function Outreach() {
   const cnt = (s: string) => recs.filter((r) => r.status === s).length;
   const sentN = cnt('sent'), failN = cnt('failed'), skipN = cnt('skipped'), total = recs.length;
   const pct = total ? Math.round(((sentN + failN + skipN) / total) * 100) : 0;
-  const nowRec = recs.find((r) => r.status === 'sending') ?? (live?.status === 'running' ? recs.find((r) => r.status === 'queued') : null);
   const sending = live?.status === 'running';
+  const repeatN = recs.filter((r) => r.status === 'skipped' && /^Already/.test(r.error ?? '')).length;
 
   return (
-    <div className="ou">
+    <div className="ou ox">
+      <div className="ox-top">
       <header className="ou-bar-top">
         <div className="ou-ttl"><span className="ou-logo"><BrandMark size={34} /></span><div><h1>HR Outreach</h1><small>AI writes it, the agent sends it one by one with your resume</small></div></div>
         <div className="ou-pills">
-          <span className="ou-pill"><i className={`ou-dot ${lim?.gmailConnected ? 'on' : ''}`} />{lim ? (lim.gmailConnected ? 'Gmail connected' : <a href="/settings/email">Connect Gmail</a>) : '…'}</span>
           <span className="ou-pill"><b>{n}</b> ready{n > 0 && <em>· ≈{minutes} min</em>}</span>
           <span className="ou-pill"><b>{lim?.sentLast24h ?? 0}</b>/{lim?.dailyLimit ?? 50} today<span className="ou-mini"><i style={{ width: `${used}%` }} /></span></span>
           <span className={`ou-pill ${lim?.mailMode === 'gmail' ? '' : 'warn'}`}>{lim?.mailMode === 'gmail' ? 'Live sending' : 'Test mode'}</span>
         </div>
       </header>
 
+
+      <Connections lim={lim} onChange={loadLimits} />
+      </div>
       {err && <div className="msg err" role="alert">{err}</div>}{ok && <div className="msg ok" role="status">{ok}</div>}
+      <Flight live={live} gmail={!!lim?.gmailConnected} waReady={!!lim?.whatsapp?.connected} waOn={wa} mailOn={mail} />
 
       <div className="ou-cols">
         {/* ---------- column A: recipients ---------- */}
@@ -274,7 +275,7 @@ export default function Outreach() {
             </div>
           )}
 
-          <textarea className="ou-ta" rows={10} value={text} onChange={(e) => setText(e.target.value)} placeholder={SAMPLE} aria-label="HR email addresses" />
+          <textarea className="ou-ta" rows={6} value={text} onChange={(e) => setText(e.target.value)} placeholder={SAMPLE} aria-label="HR email addresses" />
           <div className="ou-row">
             <input ref={file} type="file" multiple accept=".csv,.tsv,.txt,.xlsx,.xlsm,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden onChange={(e) => { onFiles(e.target.files); e.target.value = ''; }} />
             <button type="button" className="btn sm" onClick={() => file.current?.click()}><Icon name="file" size={12} />{busy === 'file' ? 'Reading…' : 'Excel / CSV / TXT'}</button>
@@ -292,7 +293,8 @@ export default function Outreach() {
                 {parsed.truncated > 0 && <Pill tone="warn">{parsed.truncated} over limit</Pill>}
                 {parsed.alreadyContacted.length > 0 && <Pill tone="warn">{parsed.alreadyContacted.length} contacted lately</Pill>}
                 {phN > 0 && <Pill tone={wa ? 'ok' : 'gray'}>📱 {phN} with phone</Pill>}
-                {poN > 0 && !wa && <Pill tone="warn">{poN} phone-only: turn on WhatsApp</Pill>}
+                {poN > 0 && !wa && <Pill tone="warn">{poN} phone-only: choose WhatsApp</Pill>}
+                {!mail && parsed.valid.length > phN && <Pill tone="warn">{parsed.valid.length - phN} without phone: skipped</Pill>}
               </div>
               <div className="ou-chips">{parsed.valid.slice(0, 60).map((v) => <span key={v.email} title={v.company ?? ''}>{who(v)}</span>)}{parsed.valid.length > 60 && <span>+{parsed.valid.length - 60}</span>}</div>
               {parsed.invalid.some((i) => !/^No email/.test(i.reason)) && <ul className="ou-bad">{parsed.invalid.filter((i) => !/^No email/.test(i.reason)).slice(0, 3).map((i, k) => <li key={k}><code>{i.line}</code> {i.reason}</li>)}</ul>}
@@ -302,25 +304,32 @@ export default function Outreach() {
 
         {/* ---------- column B: compose ---------- */}
         <section className="card ou-c ou-compose">
-          <div className="ou-h"><span className="ou-n">2</span><h2>Write the email</h2><span className="sp" />{cur && <span className="faint ou-att"><Icon name="file" size={11} />{cur.fileName}</span>}</div>
+          <div className="ou-h"><span className="ou-n">2</span><h2>{mail ? 'Write the email' : 'Write the WhatsApp message'}</h2><span className="sp" />{cur && <span className="faint ou-att"><Icon name="file" size={11} />{cur.fileName}</span>}</div>
           <div className="ou-ai">
             <div className="ou-ai-row">
               <input value={role} onChange={(e) => setRole(e.target.value)} placeholder="Role you want, e.g. Full Stack Developer" maxLength={120} aria-label="Role you want" />
               <button type="button" className="ou-ai-go icon-only" onClick={draft} disabled={!!busy} title={busy === 'draft' ? 'Writing…' : body.trim() ? 'Rewrite with AI' : 'Write with AI'} aria-label={busy === 'draft' ? 'Writing email…' : body.trim() ? 'Rewrite email with AI' : 'Write email with AI'}>{busy === 'draft' ? <span className="spin" style={{ width: 14, height: 14, borderWidth: 2, borderColor: 'rgba(255,255,255,0.3)', borderTopColor: '#fff' }} /> : <Icon name="spark" size={16} />}</button>
             </div>
-            <div className="ou-ai-chips" role="group" aria-label="Enhance the text">
+            {mail && <div className="ou-ai-chips" role="group" aria-label="Enhance the text">
               <span>Enhance</span>
               {AI_ACTIONS.map(([k, label]) => <button key={k} type="button" onClick={() => enhance(k)} disabled={!!busy || body.trim().length < 20}>{busy === 'ai:' + k ? '…' : label}</button>)}
               {undo !== null && <button type="button" className="ou-undo" onClick={() => { setBody(undo); setUndo(null); setAiNote(''); }}>↶ Undo</button>}
-            </div>
+            </div>}
             {aiNote && <div className="ou-ai-note">{aiNote}</div>}
           </div>
+          {mail ? <>
           <label className="f ou-f">Subject<input value={subject} onChange={(e) => setSubject(e.target.value)} maxLength={300} placeholder="Full Stack Developer — Your Name" /></label>
           <div className="f ou-f">
             <div className="ou-lab"><span>Message</span><span className="faint">{words} words</span></div>
-            <textarea ref={bodyRef} className="ou-ta" rows={11} value={body} onChange={(e) => setBody(e.target.value)} maxLength={8000} aria-label="Message" placeholder={'Hello {{name}},\n\nI am writing to ask whether {{company}} has openings for…\n\nTip: press the AI button (✨) to draft this from your resume.'} />
+            <textarea ref={bodyRef} className="ou-ta" rows={7} value={body} onChange={(e) => setBody(e.target.value)} maxLength={8000} aria-label="Message" placeholder={'Hello {{name}},\n\nI am writing to ask whether {{company}} has openings for…\n\nTip: press the AI button (✨) to draft this from your resume.'} />
             <div className="ou-tags"><span>Insert</span>{['{{name}}', '{{first_name}}', '{{company}}'].map((t) => <button key={t} type="button" onClick={() => insertTag(t)}>{t}</button>)}<small className="faint">Signature is added automatically.</small></div>
           </div>
+          </> : (
+          <div className="f ou-f ox-watext">
+            <div className="ou-lab"><span>Message (optional)</span><span className="faint">{waText.length}/1000</span></div>
+            <textarea className="ou-ta" rows={7} maxLength={1000} value={waText} onChange={(e) => { setWaText(e.target.value); setPrev(null); }} aria-label="WhatsApp message" placeholder={'Leave empty to use the ready-made message, or write your own, e.g.\nI am a Full Stack developer and would like to apply at {{company}}.'} />
+            <small className="faint">The greeting, your name and your resume are added automatically. Press Preview to see it.</small>
+          </div>)}
         </section>
 
         {/* ---------- column C: settings + live ---------- */}
@@ -337,35 +346,37 @@ export default function Outreach() {
               <label className="ou-check"><input type="checkbox" checked={extra} onChange={(e) => setExtra(e.target.checked)} /><span>Extra files</span></label>
             </div>
             <div className={`ou-wa ${wa ? 'on' : ''}`}>
-              <label className="ou-check"><input type="checkbox" checked={wa} disabled={!lim?.whatsapp?.configured} onChange={(e) => setWa(e.target.checked)} /><span>💬 Also send on WhatsApp <small>resume attached</small></span></label>
-              <div className="faint">{lim?.whatsapp?.configured ? (wa ? (phN ? `${phN} contact${phN === 1 ? ' has' : 's have'} a phone number.` : 'Add phone numbers (or paste a screenshot that shows them).') : lim.whatsapp.note) : (lim?.whatsapp?.note ?? 'Checking WhatsApp…')}</div>
-              {wa && <button type="button" className="ou-lnk" onClick={() => setWaOpen(!waOpen)}>{waOpen ? 'Hide' : 'Customise'} WhatsApp message ▾</button>}
-              {wa && waOpen && <textarea className="ou-ta" rows={4} maxLength={1000} value={waText} onChange={(e) => setWaText(e.target.value)} placeholder={'Optional. Replaces the middle of the message, e.g.\nI am a Full Stack developer and would like to apply at {{company}}.'} />}
+              <div className="ox-seg" role="radiogroup" aria-label="Send by">
+                {([['email', '✉ Email'], ['wa', '💬 WhatsApp'], ['both', 'Both']] as const).map(([k, label]) => <button key={k} type="button" role="radio" aria-checked={channel === k} className={channel === k ? 'on' : ''} disabled={k !== 'email' && !waLinked} onClick={() => { setChannel(k); setPrev(null); }}>{label}</button>)}
+              </div>
+              <div className="faint">{!waLinked ? (lim?.whatsapp?.note ?? 'Checking WhatsApp…') : !wa ? 'Only email is sent.' : !phN ? 'Add phone numbers (or paste a screenshot that shows them).' : `${!mail ? 'Only WhatsApp is sent, no email. ' : ''}${phN} contact${phN === 1 ? ' has' : 's have'} a phone number.`}</div>
+              {wa && mail && <button type="button" className="ou-lnk" onClick={() => setWaOpen(!waOpen)}>{waOpen ? 'Hide' : 'Customise'} WhatsApp message ▾</button>}
+              {wa && mail && waOpen && <textarea className="ou-ta" rows={4} maxLength={1000} value={waText} onChange={(e) => setWaText(e.target.value)} placeholder={'Optional. Replaces the middle of the message, e.g.\nI am a Full Stack developer and would like to apply at {{company}}.'} />}
             </div>
+            <label className="ou-check ox-force"><input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} /><span>Send even if contacted in the last 60 days</span></label>
             {gap < 30 && <div className="faint ou-warn">Very fast sending can look like spam to Gmail. For many emails, 30 sec or more is safer.</div>}
           </section>
 
           <section className="card ou-c ou-live" ref={liveRef as any}>
             <div className="ou-h"><h2>Live sending</h2><span className="sp" />{live && <Pill tone={TONES[live.status] ?? ''}>{live.status}</Pill>}</div>
             {!live ? (
-              <div className="ou-idle"><div className="ou-stage idle"><span className="ou-doc"><i /><i /><i /></span><span className="ou-track" /><span className="ou-env"><Icon name="send" size={14} /></span></div><small>Start a campaign and watch each email fly out here.</small></div>
+              <div className="ou-idle"><small>Start a campaign to see progress for each contact here.</small></div>
             ) : (
               <>
-                <div className={`ou-stage ${sending ? 'go' : ''}`}>
-                  <span className="ou-doc" title="Resume attached"><i /><i /><i /><b>PDF</b></span>
-                  <span className="ou-track"><span className="ou-fly"><Icon name="send" size={13} /></span></span>
-                  <span className="ou-to">{sending && nowRec ? <><small>Sending to</small><b>{nowRec.name || nowRec.email}</b></> : live.status === 'done' ? <><small>Finished</small><b>{sentN} sent</b></> : <><small>{live.status}</small><b>—</b></>}</span>
-                </div>
                 <div className="ou-meter"><div className="ou-ring" style={{ ['--p' as any]: pct }}><b>{pct}%</b></div>
                   <div className="ou-num"><span><b className="g">{sentN}</b> sent</span><span><b>{total - sentN - failN - skipN}</b> waiting</span>{failN > 0 && <span><b className="r">{failN}</b> failed</span>}{skipN > 0 && <span><b>{skipN}</b> skipped</span>}</div></div>
                 <div className="ou-names"><b>{live.name}</b>{sending && live.nextAt ? <small>next at {new Date(live.nextAt).toLocaleTimeString()}</small> : null}</div>
                 {live.note && <div className="msg warn" style={{ margin: 0 }}>{live.note}</div>}
+                {repeatN > 0 && live.status !== 'cancelled' && <div className="msg warn" style={{ margin: 0, display: 'grid', gap: 6 }}>
+                  <span>{repeatN} skipped: already contacted in the last 60 days.</span>
+                  <button type="button" className="btn sm primary" style={{ justifySelf: 'start' }} onClick={() => resendSkipped(live.id, repeatN)}>Send to them anyway</button>
+                </div>}
                 <div className="ou-feed">{recs.map((r) => (
                   <div key={r.email} className={`ou-r ${r.status}`}>
                     <span className="ou-st">{r.status === 'sent' ? <svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg> : r.status === 'failed' ? '!' : r.status === 'sending' ? <i className="ou-spin" /> : r.status === 'skipped' ? '–' : ''}</span>
                     <span className="ou-em">{r.name ? <b>{r.name}</b> : null}{r.email}</span>
                     <span className="ou-ch">{!r.phoneOnly && <i className={r.status} title="Email">✉</i>}{r.phone && live.whatsapp && <i className={`wa ${r.waStatus ?? (r.status === 'sending' ? 'sending' : '')}`} title={r.waError ?? 'WhatsApp'}>💬</i>}</span>
-                    <small>{r.status === 'sent' ? (r.waStatus === 'failed' ? 'sent · WA failed' : 'sent ✓') : r.status === 'sending' ? 'sending…' : r.status === 'failed' ? (r.error ?? r.waError ?? 'failed') : r.status}</small>
+                    <small>{r.status === 'sent' ? (r.waStatus === 'failed' ? 'sent · WA failed' : 'sent ✓') : r.status === 'sending' ? 'sending…' : r.status === 'failed' ? (r.error ?? r.waError ?? 'failed') : r.status === 'skipped' && /^Already/.test(r.error ?? '') ? <span title={r.error}>sent earlier</span> : r.status}</small>
                   </div>))}</div>
                 <div className="ou-row">
                   {live.status === 'running' && <button className="btn sm" onClick={() => act(live.id, 'pause')}><Icon name="pause" size={12} />Pause</button>}
@@ -382,31 +393,18 @@ export default function Outreach() {
       <div className="ou-bottom card">
         <ul className="ou-checks">{checks.map((c) => <li key={c.t} className={c.ok ? 'ok' : ''}><i>{c.ok ? '✓' : ''}</i>{c.t}</li>)}</ul>
         <span className="sp" />
-        <button type="button" className="btn sm" onClick={preview} disabled={!body.trim() || !!busy}><Icon name="search" size={13} />{busy === 'prev' ? 'Building…' : 'Preview'}</button>
+        <button type="button" className="btn sm" onClick={preview} disabled={(mail && !body.trim()) || !!busy}><Icon name="search" size={13} />{busy === 'prev' ? 'Building…' : 'Preview'}</button>
         <button type="button" className="btn sm" onClick={() => create(false)} disabled={!ready || !!busy}>Save draft</button>
         <button type="button" className="btn primary ou-start" onClick={() => create(true)} disabled={!ready || !!busy}><Icon name="send" size={14} />{busy === 'start' ? 'Starting…' : `Start sending${n ? ` to ${n}` : ''}`}</button>
       </div>
 
-      {camps.length > 0 && (
-        <section className="card ou-c">
-          <div className="ou-h"><h2>Campaigns</h2><span className="sp" /><small className="faint">{camps.length} total</small></div>
-          <div className="ou-clist">{camps.map((c) => {
-            const d = c.counts.sent + c.counts.failed + c.counts.skipped; const p = c.total ? Math.round((d / c.total) * 100) : 0;
-            return (
-              <button key={c.id} type="button" className={`ou-cm ${liveId === c.id ? 'on' : ''}`} onClick={() => { setLiveId(c.id); liveRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }}>
-                <span className="ou-cm-t"><b>{c.name}</b><Pill tone={TONES[c.status] ?? ''}>{c.status}</Pill></span>
-                <span className="ou-prog"><i style={{ width: `${p}%` }} /></span>
-                <small>{c.counts.sent}/{c.total} sent{c.counts.failed ? ` · ${c.counts.failed} failed` : ''}</small>
-              </button>);
-          })}</div>
-        </section>
-      )}
+      <Link className="card ox-all" href="/outreach/campaigns"><Icon name="kanban" size={15} /><b>Manage all campaigns</b><span className="faint">{camps.length} total</span><span className="sp" /><Icon name="arrow" size={15} /></Link>
 
       {prev && (
         <div className="ou-modal" role="dialog" aria-modal="true" aria-label="Email preview" onClick={() => setPrev(null)}>
           <div className="ou-modal-in" onClick={(e) => e.stopPropagation()}>
             <div className="ou-sub">
-              <span className="ou-tabs"><button type="button" className={prevTab === 'email' ? 'on' : ''} onClick={() => setPrevTab('email')}>✉ Email</button>{wa && <button type="button" className={prevTab === 'wa' ? 'on' : ''} onClick={() => setPrevTab('wa')}>💬 WhatsApp</button>}</span>
+              <span className="ou-tabs">{mail && <button type="button" className={prevTab === 'email' ? 'on' : ''} onClick={() => setPrevTab('email')}>✉ Email</button>}{wa && <button type="button" className={prevTab === 'wa' ? 'on' : ''} onClick={() => setPrevTab('wa')}>💬 WhatsApp</button>}</span>
               <span className="ou-subj">{prevTab === 'email' ? <><b>Subject:</b> {prev.subject}</> : 'Sample recipient: Priya Sharma, Acme Technologies'}</span><button className="btn sm" onClick={() => setPrev(null)}>Close</button></div>
             {prevTab === 'email' ? <iframe title="Email preview" sandbox="" srcDoc={prev.html} /> : (
               <div className="wa-chat"><div className="wa-bub"><div className="wa-doc"><span>PDF</span><b>{prev.resumeName ?? 'resume.pdf'}</b></div><div className="wa-txt">{prev.whatsapp}</div><small>now ✓✓</small></div></div>

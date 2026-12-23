@@ -10,12 +10,13 @@ import { normalizePhone, renderWhatsAppText, urlsIn } from '../domain/outreach';
 import { Job } from '../jobs/job.schema';
 import { ResumesService } from '../resumes/resumes.service';
 import { User } from '../users/user.schema';
+import { WaWebError, WaWebService } from './wa-web.service';
 
 export class WhatsappError extends Error {
   constructor(message: string, readonly code?: number, readonly accountWide = false) { super(message); }
 }
 export interface WaFile { filename: string; mime: string; data: Buffer }
-export interface WaSend { to: string; text: string; /** Reused as the gateway's Idempotency-Key so a retry never double-sends. */ key?: string; resume?: WaFile | null; /** Values for the template body, in order: first name, sender, company, role. */ vars?: string[] }
+export interface WaSend { /** Whose WhatsApp to send from, when they linked their own by QR. */ userId?: string; to: string; text: string; /** Reused as the gateway's Idempotency-Key so a retry never double-sends. */ key?: string; resume?: WaFile | null; /** Values for the template body, in order: first name, sender, company, role. */ vars?: string[] }
 
 export const SendJobDto = z.object({ jobId: z.string().regex(/^[a-f0-9]{24}$/i), phone: z.string().max(40).optional(), resumeId: z.string().regex(/^[a-f0-9]{24}$/i).optional() });
 
@@ -42,14 +43,23 @@ export class WhatsappService {
     @InjectModel(Job.name) private readonly jobs: Model<Job>,
     @InjectModel(User.name) private readonly users: Model<User>,
     private readonly resumes: ResumesService, private readonly settings: AiSettingsService, private readonly audit: AuditService,
+    private readonly web: WaWebService,
   ) {}
 
-  get configured() { return env.waConfigured; }
-  status() {
+  /** A QR-linked number wins; otherwise the server-wide gateway or Meta setup. */
+  configuredFor(userId: string) { return env.waConfigured || this.web.hasSession(userId); }
+  status(userId: string) {
+    const link = this.web.link(userId);
+    const extra = { qrSupported: this.web.supported, link: { ...link, qr: null }, linked: this.web.hasSession(userId), serverSetup: env.waConfigured };
+    if (link.state === 'connected' || extra.linked) return { ...extra, configured: true, connected: link.state === 'connected', mode: 'qr', template: null, defaultCountry: env.waDefaultCc, phone: link.phone, channel: null,
+      note: link.state === 'connected' ? `Sends from your own WhatsApp${link.phone ? ` (${link.phone})` : ''}, with the resume attached. Keep the gap at 30 sec or more.` : 'Your linked WhatsApp is reconnecting.' };
+    return { ...extra, ...this.serverStatus(), connected: env.waConfigured };
+  }
+  private serverStatus() {
     if (env.waGatewayOn) return { configured: true, mode: 'gateway', template: null, defaultCountry: env.waDefaultCc, phone: env.waConnectedPhone || null, channel: env.waChannel || null,
-      note: `Sends from your connected WhatsApp${env.waConnectedPhone ? ` (${env.waConnectedPhone})` : ''}${env.waChannel ? `, channel ${env.waChannel}` : ''}, with the resume attached. Unofficial gateway: keep the gap at 10 sec or more.` };
-    return { configured: env.waConfigured, mode: env.waTemplate ? 'template' : 'session', template: env.waTemplate || null, defaultCountry: env.waDefaultCc,
-      note: env.waConfigured ? (env.waTemplate ? 'Messages go out as your approved template, with the resume attached.' : 'Messages go out as normal chat messages. WhatsApp delivers them only to people who messaged you in the last 24 hours; set WHATSAPP_TEMPLATE_NAME to message new people.') : 'Add WHATSAPP_BASE_URL and WHATSAPP_API_KEY to the server .env to turn this on.' };
+      note: `Sends through the server gateway${env.waConnectedPhone ? ` (${env.waConnectedPhone})` : ''}${env.waChannel ? `, channel ${env.waChannel}` : ''}, with the resume attached. Unofficial gateway: keep the gap at 10 sec or more.` };
+    return { configured: env.waConfigured, mode: env.waTemplate ? 'template' : 'session', template: env.waTemplate || null, defaultCountry: env.waDefaultCc, phone: null, channel: null,
+      note: env.waConfigured ? (env.waTemplate ? 'Messages go out as your approved template, with the resume attached.' : 'Messages go out as normal chat messages. WhatsApp delivers them only to people who messaged you in the last 24 hours; set WHATSAPP_TEMPLATE_NAME to message new people.') : 'Connect your WhatsApp with a QR code to turn this on.' };
   }
 
   private async call(path: string, init: RequestInit): Promise<any> {
@@ -117,6 +127,11 @@ export class WhatsappService {
   /** Sends one message with the resume attached. Returns the provider's message id (it means "accepted", not "read"). */
   async send(o: WaSend): Promise<{ messageId: string }> {
     const to = normalizePhone(o.to, env.waDefaultCc); if (!to) throw new WhatsappError('That phone number looks invalid.');
+    if (o.userId && this.web.hasSession(o.userId)) {
+      // Never fall back to another number when the user's own linked one is offline.
+      try { return await this.web.send(o.userId, to, o.text, o.resume, o.key); }
+      catch (e) { if (e instanceof WaWebError) throw new WhatsappError(e.message, undefined, e.accountWide); throw e; }
+    }
     if (env.waGatewayOn) return this.sendGateway(to, o);
     const docId = o.resume ? await this.mediaId(o.resume) : null;
     const json = { 'Content-Type': 'application/json' };
@@ -139,7 +154,7 @@ export class WhatsappService {
 
   /** Job Finder button: one WhatsApp message with the user's resume for a listed job. */
   async sendForJob(userId: string, dto: z.infer<typeof SendJobDto>) {
-    if (!env.waConfigured) throw new BadRequestException('WhatsApp sending is not set up on the server yet. Add WHATSAPP_BASE_URL and WHATSAPP_API_KEY to .env.');
+    if (!this.configuredFor(userId)) throw new BadRequestException('WhatsApp is not connected. Scan the QR code on the HR Outreach page first.');
     const [job, u] = await Promise.all([this.jobs.findById(dto.jobId).lean(), this.users.findById(userId).lean()]);
     if (!job || !u) throw new NotFoundException('Job not found');
     const phone = normalizePhone(dto.phone || (job as any).contactPhone || '', env.waDefaultCc);
@@ -150,7 +165,7 @@ export class WhatsappService {
     const meta = await this.resumes.pick(userId, rid ?? undefined); const sig = await this.settings.signatureFor(userId);
     const text = renderWhatsAppText({ senderName: u.name, role: job.title, company: job.company, skills: meta?.skills, links: urlsIn(sig ?? ''), custom: `I'm *${u.name}*. I'm interested in the *${job.title}* role at *${job.company}*, and I'm sharing my resume for your review.` });
     try {
-      const r = await this.send({ to: phone, text, key: `job-${dto.jobId}-${phone}`, resume: file, vars: ['there', u.name, job.company ?? '', job.title ?? ''] });
+      const r = await this.send({ userId, to: phone, text, key: `job-${dto.jobId}-${phone}`, resume: file, vars: ['there', u.name, job.company ?? '', job.title ?? ''] });
       await this.audit.record({ userId, actor: 'user', action: 'whatsapp.sent', entityType: 'job', entityId: dto.jobId, result: 'success', meta: { to: `+${phone.slice(0, 4)}…${phone.slice(-2)}` } });
       return { ok: true, to: `+${phone}`, messageId: r.messageId };
     } catch (e: any) {

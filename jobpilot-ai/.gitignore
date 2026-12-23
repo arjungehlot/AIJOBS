@@ -12,6 +12,9 @@ out/
 .env.*
 .env*.local
 *.env
+
+# QR-linked WhatsApp logins (private)
+.wa-sessions/
 !.env.example
 !apps/**/.env.example
 

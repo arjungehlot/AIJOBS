@@ -77,6 +77,8 @@ export const env = {
   get waChannel() { return (process.env.WHATSAPP_CHANNEL_NAME ?? '').trim(); },
   /** Header that carries the gateway key (default x-api-key; "bearer" sends Authorization: Bearer). Both are tried automatically. */
   get waAuthHeader() { return (process.env.WHATSAPP_AUTH_HEADER ?? 'x-api-key').trim().toLowerCase(); },
+  /** Where QR-linked WhatsApp logins are saved. Keep it private and persistent. */
+  get waSessionDir() { return (process.env.WHATSAPP_SESSION_DIR ?? '.wa-sessions').trim() || '.wa-sessions'; },
   get waConfigured() { return this.waGatewayOn || !!(this.waToken && this.waPhoneId); },
   get mailProvider() { return process.env.MAIL_PROVIDER ?? 'mock'; },
 };

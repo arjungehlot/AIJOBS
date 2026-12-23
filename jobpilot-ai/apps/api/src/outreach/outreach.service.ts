@@ -31,10 +31,17 @@ const ACTIONS: Record<string, string> = {
   grammar: 'Fix spelling, grammar and punctuation only. Do not change wording otherwise.',
 };
 export const CampaignDto = z.object({
-  name: z.string().trim().min(1).max(120), subject: z.string().trim().min(3).max(300), body: z.string().trim().min(20).max(8000),
+  name: z.string().trim().min(1).max(120), subject: z.string().trim().max(300).default(''), body: z.string().trim().max(8000).default(''),
+  email: z.boolean().default(true),
+  /** Send even to people contacted in the last 60 days. */
+  force: z.boolean().default(false),
   resumeId: oid, includeExtraFiles: z.boolean().default(true), gapSec: z.number().int().min(10).max(600).default(45),
   recipientsText: z.string().max(60_000), start: z.boolean().default(false),
   whatsapp: z.boolean().default(false), waText: z.string().trim().max(1000).optional(),
+}).superRefine((d, ctx) => {
+  if (!d.email && !d.whatsapp) ctx.addIssue({ code: 'custom', path: ['email'], message: 'Choose Email, WhatsApp or both' });
+  if (d.email && d.subject.length < 3) ctx.addIssue({ code: 'custom', path: ['subject'], message: 'Write a subject' });
+  if (d.email && d.body.length < 20) ctx.addIssue({ code: 'custom', path: ['body'], message: 'Write a message' });
 });
 
 const DAY = 24 * 3600_000;
@@ -58,7 +65,7 @@ export class OutreachService {
   // ---- info ----
   async limits(userId: string) {
     const sent = await this.sentSince(userId, new Date(Date.now() - DAY));
-    return { dailyLimit: env.outreachDailyLimit, sentLast24h: sent, maxRecipients: MAX_RECIPIENTS, minGapSec: 10, mailMode: env.mailProvider, gmailConnected: await this.gmail.hasAccount(userId), whatsapp: this.wa.status() };
+    return { dailyLimit: env.outreachDailyLimit, sentLast24h: sent, maxRecipients: MAX_RECIPIENTS, minGapSec: 10, mailMode: env.mailProvider, gmailConnected: await this.gmail.hasAccount(userId), whatsapp: this.wa.status(userId) };
   }
   private sentSince(userId: string, since: Date) { return this.recs.countDocuments({ userId, status: 'sent', sentAt: { $gte: since } }); }
 
@@ -160,27 +167,32 @@ export class OutreachService {
     await this.context(userId, dto.resumeId); // resume must exist with a file
     const u = await this.users.findById(userId).lean();
     const parsed = parseRecipients(dto.recipientsText, { selfEmail: u?.email, defaultCc: env.waDefaultCc });
-    if (dto.whatsapp && !this.wa.configured) throw new BadRequestException('WhatsApp sending is not set up on the server yet. Add WHATSAPP_BASE_URL and WHATSAPP_API_KEY to .env, or turn WhatsApp off.');
+    if (dto.whatsapp && !this.wa.configuredFor(userId)) throw new BadRequestException('WhatsApp is not connected. Scan the QR code to connect it, or turn WhatsApp off.');
     // Without WhatsApp, people who only have a phone number cannot be reached, so they are left out (and counted).
-    const people = dto.whatsapp ? parsed.valid : parsed.valid.filter((r) => !isPhoneOnly(r.email));
-    const skippedPhoneOnly = parsed.valid.length - people.length;
+    // WhatsApp only: people without a phone number are left out, and each number is messaged once.
+    const phones = new Set<string>();
+    const people = !dto.email ? parsed.valid.filter((r) => !!r.phone && !phones.has(r.phone) && !!phones.add(r.phone))
+      : dto.whatsapp ? parsed.valid : parsed.valid.filter((r) => !isPhoneOnly(r.email));
+    const skippedPhoneOnly = dto.email ? parsed.valid.length - people.length : 0;
+    const skippedNoPhone = dto.email ? 0 : parsed.valid.length - people.length;
+    if (!dto.email && !people.length) throw new BadRequestException('Add at least one phone number to send on WhatsApp.');
     if (!people.length) throw new BadRequestException(skippedPhoneOnly ? 'These contacts only have phone numbers. Turn on “Also send on WhatsApp” to message them.' : 'Add at least one valid HR email address or phone number');
-    const camp = await this.camps.create({ userId, name: dto.name, subject: dto.subject, body: dto.body, resumeId: dto.resumeId, includeExtraFiles: dto.includeExtraFiles, gapSec: dto.gapSec, status: 'draft', whatsapp: dto.whatsapp, waText: dto.waText || undefined });
-    await this.recs.insertMany(people.map((r, i) => ({ campaignId: camp._id, userId, email: r.email, phone: dto.whatsapp ? r.phone : undefined, name: r.name, company: r.company, order: i, key: randomBytes(16).toString('hex') })));
+    const camp = await this.camps.create({ userId, name: dto.name, email: dto.email, allowRepeat: dto.force, subject: dto.email ? dto.subject : 'WhatsApp message', body: dto.email ? dto.body : '(WhatsApp only)', resumeId: dto.resumeId, includeExtraFiles: dto.includeExtraFiles, gapSec: dto.gapSec, status: 'draft', whatsapp: dto.whatsapp, waText: dto.waText || undefined });
+    await this.recs.insertMany(people.map((r, i) => ({ campaignId: camp._id, userId, email: r.email, phone: dto.whatsapp ? r.phone : undefined, waOnly: !dto.email, name: r.name, company: r.company, order: i, key: randomBytes(16).toString('hex') })));
     await this.audit.record({ userId, actor: 'user', action: 'outreach.created', entityType: 'outreach', entityId: String(camp._id), result: 'success', meta: { recipients: people.length, whatsapp: dto.whatsapp } });
     if (dto.start) await this.start(userId, String(camp._id));
-    return { id: String(camp._id), recipients: people.length, withPhone: dto.whatsapp ? people.filter((r) => r.phone).length : 0, skippedPhoneOnly, skippedInvalid: parsed.invalid.length, duplicates: parsed.duplicates, truncated: parsed.truncated };
+    return { id: String(camp._id), recipients: people.length, withPhone: dto.whatsapp ? people.filter((r) => r.phone).length : 0, skippedPhoneOnly, skippedNoPhone, skippedInvalid: parsed.invalid.length, duplicates: parsed.duplicates, truncated: parsed.truncated };
   }
 
   private async own(userId: string, id: string) {
-    const c = await this.camps.findOne({ _id: id, userId }); if (!c) throw new NotFoundException('Campaign not found'); return c;
+    const c = await this.camps.findOne({ _id: id, userId, deleted: { $ne: true } }); if (!c) throw new NotFoundException('Campaign not found'); return c;
   }
 
   async start(userId: string, id: string) {
     const c = await this.own(userId, id);
     if (['done', 'cancelled'].includes(c.status)) throw new BadRequestException('This campaign has finished. Create a new one.');
-    if (c.whatsapp && !this.wa.configured) throw new BadRequestException('WhatsApp sending is not set up on the server yet (WHATSAPP_BASE_URL / WHATSAPP_API_KEY).');
-    const needsMail = !!(await this.recs.exists({ campaignId: c._id, status: 'queued', email: { $not: /@phone\.jobpilot\.invalid$/ } }));
+    if (c.whatsapp && !this.wa.configuredFor(userId)) throw new BadRequestException('WhatsApp is not connected. Scan the QR code on the HR Outreach page.');
+    const needsMail = c.email !== false && !!(await this.recs.exists({ campaignId: c._id, status: 'queued', email: { $not: /@phone\.jobpilot\.invalid$/ } }));
     if (needsMail && env.mailProvider === 'gmail' && !(await this.gmail.hasAccount(userId))) throw new BadRequestException('Connect your Gmail first (sign in with Google or Email Setup). Emails are sent from your own address.');
     await this.context(userId, c.resumeId ? String(c.resumeId) : undefined);
     c.status = 'running'; c.nextAt = new Date(); c.startedAt ??= new Date(); c.note = undefined; await c.save();
@@ -202,19 +214,53 @@ export class OutreachService {
     return { requeued: r.modifiedCount };
   }
 
+  /** Re-queues the people who were skipped as "already contacted" and sends to them, on the user's explicit request. */
+  async resendSkipped(userId: string, id: string) {
+    const c = await this.own(userId, id);
+    if (c.status === 'cancelled') throw new BadRequestException('This campaign was cancelled. Create a new one.');
+    const r = await this.recs.updateMany({ campaignId: c._id, status: 'skipped', error: /^Already/ }, { $set: { status: 'queued' }, $unset: { error: '' } });
+    if (!r.modifiedCount) throw new BadRequestException('Nobody in this campaign was skipped for being contacted already.');
+    c.allowRepeat = true; c.status = 'paused'; c.finishedAt = undefined; await c.save();
+    await this.audit.record({ userId, actor: 'user', action: 'outreach.resend_skipped', entityType: 'outreach', entityId: id, result: 'success', meta: { recipients: r.modifiedCount } });
+    await this.start(userId, id);
+    return { requeued: r.modifiedCount };
+  }
+
+  /** Copies a campaign and sends it to everyone in it again, on the user's explicit request. The original stays as history. */
+  async sendAgain(userId: string, id: string) {
+    const c = await this.own(userId, id);
+    if (c.status === 'running') throw new BadRequestException('This campaign is still sending. Pause or wait for it to finish.');
+    const old = await this.recs.find({ campaignId: c._id }).sort({ order: 1 }).lean();
+    if (!old.length) throw new BadRequestException('This campaign has no contacts.');
+    if (c.whatsapp && !this.wa.configuredFor(userId)) throw new BadRequestException('WhatsApp is not connected. Scan the QR code on the HR Outreach page.');
+    await this.context(userId, c.resumeId ? String(c.resumeId) : undefined);
+    const copy = await this.camps.create({ userId, name: `${c.name.replace(/ \(again\)$/, '').slice(0, 110)} (again)`, email: c.email !== false, allowRepeat: true, subject: c.subject, body: c.body, resumeId: c.resumeId, includeExtraFiles: c.includeExtraFiles, gapSec: c.gapSec, status: 'draft', whatsapp: c.whatsapp, waText: c.waText });
+    await this.recs.insertMany(old.map((r, i) => ({ campaignId: copy._id, userId, email: r.email, phone: r.phone, waOnly: r.waOnly, name: r.name, company: r.company, order: i, key: randomBytes(16).toString('hex') })));
+    await this.audit.record({ userId, actor: 'user', action: 'outreach.send_again', entityType: 'outreach', entityId: String(copy._id), result: 'success', meta: { from: id, recipients: old.length } });
+    await this.start(userId, String(copy._id));
+    return { id: String(copy._id), recipients: old.length };
+  }
+  async remove(userId: string, id: string) {
+    const c = await this.own(userId, id);
+    if (!['done', 'cancelled'].includes(c.status)) await this.cancel(userId, id);
+    await this.camps.updateOne({ _id: c._id }, { $set: { deleted: true } });
+    await this.audit.record({ userId, actor: 'user', action: 'outreach.deleted', entityType: 'outreach', entityId: id, result: 'success' });
+    return { deleted: true };
+  }
+
   async list(userId: string) {
-    const camps = await this.camps.find({ userId }).sort({ createdAt: -1 }).limit(30).lean();
+    const camps = await this.camps.find({ userId, deleted: { $ne: true } }).sort({ createdAt: -1 }).limit(200).lean();
     const agg = await this.recs.aggregate([{ $match: { campaignId: { $in: camps.map((c) => c._id) } } }, { $group: { _id: { c: '$campaignId', s: '$status' }, n: { $sum: 1 } } }]);
     return camps.map((c) => {
       const counts: Record<string, number> = { queued: 0, sending: 0, sent: 0, failed: 0, skipped: 0 };
       for (const a of agg) if (String(a._id.c) === String(c._id)) counts[a._id.s] = a.n;
-      return { id: String(c._id), name: c.name, subject: c.subject, status: c.status, gapSec: c.gapSec, nextAt: c.nextAt ?? null, note: c.note ?? null, createdAt: (c as any).createdAt, counts, total: Object.values(counts).reduce((x, y) => x + y, 0) };
+      return { id: String(c._id), name: c.name, email: c.email !== false, whatsapp: !!c.whatsapp, subject: c.subject, status: c.status, gapSec: c.gapSec, nextAt: c.nextAt ?? null, note: c.note ?? null, createdAt: (c as any).createdAt, counts, total: Object.values(counts).reduce((x, y) => x + y, 0) };
     });
   }
   async detail(userId: string, id: string) {
     const c = await this.own(userId, id);
-    const recipients = await this.recs.find({ campaignId: c._id }).sort({ order: 1 }).select('email phone name company status error sentAt order waStatus waError').lean();
-    return { id, whatsapp: !!c.whatsapp, name: c.name, subject: c.subject, body: c.body, status: c.status, note: c.note ?? null, nextAt: c.nextAt ?? null, gapSec: c.gapSec, recipients: recipients.map((r) => ({ email: isPhoneOnly(r.email) ? `+${r.phone}` : r.email, phone: r.phone ?? null, phoneOnly: isPhoneOnly(r.email), waStatus: r.waStatus ?? null, waError: r.waError ?? null, name: r.name ?? null, company: r.company ?? null, status: r.status, error: r.error ?? null, sentAt: r.sentAt ?? null })) };
+    const recipients = await this.recs.find({ campaignId: c._id }).sort({ order: 1 }).select('email phone waOnly name company status error sentAt order waStatus waError').lean();
+    return { id, whatsapp: !!c.whatsapp, email: c.email !== false, name: c.name, subject: c.subject, body: c.body, status: c.status, note: c.note ?? null, nextAt: c.nextAt ?? null, gapSec: c.gapSec, recipients: recipients.map((r) => ({ email: r.waOnly || isPhoneOnly(r.email) ? `+${r.phone}` : r.email, phone: r.phone ?? null, phoneOnly: !!r.waOnly || isPhoneOnly(r.email), waStatus: r.waStatus ?? null, waError: r.waError ?? null, name: r.name ?? null, company: r.company ?? null, status: r.status, error: r.error ?? null, sentAt: r.sentAt ?? null })) };
   }
 
   // ---- sender: one email per due campaign per tick ----
@@ -239,14 +285,19 @@ export class OutreachService {
       return;
     }
     // Never write twice to the same person within 60 days (any campaign).
-    const dup = await this.recs.exists({ userId, email: rec.email, status: 'sent', sentAt: { $gte: new Date(now.getTime() - SKIP_WINDOW) }, _id: { $ne: rec._id } });
-    if (dup) { rec.status = 'skipped'; rec.error = isPhoneOnly(rec.email) ? 'Already messaged in the last 60 days' : 'Already emailed in the last 60 days'; await rec.save(); c.nextAt = now; await c.save(); return; }
+    // Each channel is counted on its own: a WhatsApp-only message does not block a later email.
+    const mailOn = c.email !== false;
+    const since = { $gte: new Date(now.getTime() - SKIP_WINDOW) };
+    const dup = !c.allowRepeat && await this.recs.exists(mailOn
+      ? { userId, email: rec.email, status: 'sent', waOnly: { $ne: true }, sentAt: since, _id: { $ne: rec._id } }
+      : { userId, phone: rec.phone, waStatus: 'sent', waSentAt: since, _id: { $ne: rec._id } });
+    if (dup) { rec.status = 'skipped'; rec.error = !mailOn || isPhoneOnly(rec.email) ? 'Already messaged in the last 60 days' : 'Already emailed in the last 60 days'; await rec.save(); c.nextAt = now; await c.save(); return; }
 
     let ctx: Awaited<ReturnType<OutreachService['context']>>;
     try { ctx = await this.context(userId, c.resumeId ? String(c.resumeId) : undefined); }
     catch (e: any) { await this.requeue(rec); c.status = 'paused'; c.note = `Paused: ${String(e?.message ?? 'resume not available')}`; await c.save(); return; }
     const r = { email: rec.email, name: rec.name, company: rec.company };
-    const phoneOnly = isPhoneOnly(rec.email);
+    const phoneOnly = !mailOn || isPhoneOnly(rec.email); // nothing to email
     if (!phoneOnly) {
     const body = fillTemplate(c.body, r); const subject = fillTemplate(c.subject, r);
     const html = renderOutreachHtml({ body, signature: ctx.signature, senderName: ctx.u.name, attachmentNames: ctx.names, preheader: body.slice(0, 90) });
@@ -282,7 +333,7 @@ export class OutreachService {
       const meta = await this.resumes.pick(userId, c.resumeId ? String(c.resumeId) : undefined);
       const text = renderWhatsAppText({ recipientName: r.name, company: r.company, senderName: ctx.u.name, skills: meta?.skills, links: urlsIn(ctx.signature), custom: c.waText ? fillWa(c.waText, r) : undefined });
       const first = r.name?.trim() ? r.name.trim().split(/\s+/)[0] : 'Hiring Team';
-      const out = await this.wa.send({ to: rec.phone, text, resume: ctx.resume, key: rec.key, vars: [first, ctx.u.name, r.company?.trim() || 'your company', ''] });
+      const out = await this.wa.send({ userId, to: rec.phone, text, resume: ctx.resume, key: rec.key, vars: [first, ctx.u.name, r.company?.trim() || 'your company', ''] });
       rec.waStatus = 'sent'; rec.waSentAt = new Date(); rec.waMessageId = out.messageId; rec.waError = undefined;
       if (phoneOnly) { rec.status = 'sent'; rec.sentAt = new Date(); rec.error = undefined; }
       await rec.save();
@@ -309,8 +360,8 @@ export class OutreachService {
     const stuck = await this.recs.find({ status: 'sending', updatedAt: { $lt: new Date(now.getTime() - 5 * 60_000) } }).limit(20);
     for (const r of stuck) {
       if (this.busy.has(String(r.campaignId))) continue;
-      const hit = await this.mail.findSent(r.key, String(r.userId)).catch(() => null);
-      if (hit) { r.status = 'sent'; r.sentAt = new Date(); r.messageId = hit.messageId; r.threadId = hit.threadId; } else { r.status = 'failed'; r.error = 'Outcome unknown: check your Gmail Sent folder before retrying'; }
+      const hit = r.waOnly ? null : await this.mail.findSent(r.key, String(r.userId)).catch(() => null);
+      if (hit) { r.status = 'sent'; r.sentAt = new Date(); r.messageId = hit.messageId; r.threadId = hit.threadId; } else { r.status = 'failed'; r.error = r.waOnly ? 'Outcome unknown: check the chat in WhatsApp' : 'Outcome unknown: check your Gmail Sent folder before retrying'; }
       await r.save();
     }
   }

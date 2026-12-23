@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post } from '@nestjs/common';
 import { AuthUser, CurrentUser } from '../common/auth';
 import { ObjectIdPipe } from '../common/object-id.pipe';
 import { ZodPipe } from '../common/zod.pipe';
@@ -20,5 +20,8 @@ export class OutreachController {
   @Post('campaigns/:id/start') start(@CurrentUser() u: AuthUser, @Param('id', ObjectIdPipe) id: string) { return this.svc.start(u.id, id); }
   @Post('campaigns/:id/pause') pause(@CurrentUser() u: AuthUser, @Param('id', ObjectIdPipe) id: string) { return this.svc.pause(u.id, id); }
   @Post('campaigns/:id/cancel') cancel(@CurrentUser() u: AuthUser, @Param('id', ObjectIdPipe) id: string) { return this.svc.cancel(u.id, id); }
+  @Post('campaigns/:id/resend-skipped') resend(@CurrentUser() u: AuthUser, @Param('id', ObjectIdPipe) id: string) { return this.svc.resendSkipped(u.id, id); }
+  @Post('campaigns/:id/send-again') again(@CurrentUser() u: AuthUser, @Param('id', ObjectIdPipe) id: string) { return this.svc.sendAgain(u.id, id); }
+  @Delete('campaigns/:id') remove(@CurrentUser() u: AuthUser, @Param('id', ObjectIdPipe) id: string) { return this.svc.remove(u.id, id); }
   @Post('campaigns/:id/retry') retry(@CurrentUser() u: AuthUser, @Param('id', ObjectIdPipe) id: string) { return this.svc.retryFailed(u.id, id); }
 }
